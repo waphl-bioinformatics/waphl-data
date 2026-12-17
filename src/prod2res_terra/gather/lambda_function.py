@@ -212,9 +212,31 @@ def find_most_recent_per_entity(submissions):
 # Batch Job Submission
 # ============================================================================
 
+IN_FLIGHT_STATUSES = ("SUBMITTED", "PENDING", "RUNNABLE", "STARTING", "RUNNING")
+
+
+def batch_job_name(project, workspace, submission_id):
+    return f"{project[:10]}_{workspace[:10]}_{submission_id[:8]}"
+
+
+def in_flight_job_names():
+    """Names of copy jobs that haven't finished, or None if Batch can't be
+    queried (callers then fall back to the previous behaviour)."""
+    names = set()
+    try:
+        paginator = BATCH.get_paginator("list_jobs")
+        for status in IN_FLIGHT_STATUSES:
+            for page in paginator.paginate(jobQueue=JOB_QUEUE, jobStatus=status):
+                names.update(j["jobName"] for j in page.get("jobSummaryList", []))
+    except Exception as e:
+        log_print(f"WARNING: could not list in-flight Batch jobs: {e}")
+        return None
+    return names
+
+
 def submit_batch_job(project, workspace, submission_id, workflow, entity_type, date_str):
     """Submit an AWS Batch job for a Terra submission."""
-    job_name = f"{project[:10]}_{workspace[:10]}_{submission_id[:8]}"
+    job_name = batch_job_name(project, workspace, submission_id)
     
     try:
         BATCH.submit_job(
@@ -307,6 +329,11 @@ def process_workspace(workspace):
         cached_terminal = set()
         cached_incomplete = set()
     
+    # Copy jobs still running from an earlier invocation. Their cache rows stay
+    # 'pending' until the job finishes, so without this check every 2-hour run
+    # submitted a duplicate job for them.
+    in_flight = in_flight_job_names()
+
     # Determine which runs to process
     new_runs = {}
     new_cache_entries = []
@@ -314,6 +341,10 @@ def process_workspace(workspace):
     for sub_id, meta in eligible_runs.items():
         # If already complete/partial in cache, skip — no update needed
         if sub_id in cached_terminal:
+            continue
+
+        if in_flight and batch_job_name(TERRA_PROJECT, workspace, sub_id) in in_flight:
+            log_print(f"Submission {sub_id} still has a copy job in progress; not resubmitting")
             continue
 
         # Determine status

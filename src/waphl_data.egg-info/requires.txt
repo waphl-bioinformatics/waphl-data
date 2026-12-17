@@ -9,3 +9,7 @@ jsonschema>=4.23
 firecloud>=0.16.39
 google-cloud-storage>=2.18
 tornado
+
+[test]
+pytest>=8
+moto[s3,sns,sqs]>=5

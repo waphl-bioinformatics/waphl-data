@@ -13,14 +13,59 @@ from shared import io_ops, ui
 from dashboard.inspect import result_table, utils
 
 from shared.io_ops import FILES_PREFIX, RESULTS_PREFIX
+from shared import data_processing, schemas
 from shared.data_processing import (
     FILES_TABLE_MERGE_KEYS,
     FILES_TABLE_PARTITIONS,
+    FILES_TABLE_DASHBOARD_UPDATE_COLS,
     RESULTS_TABLE_MERGE_KEYS,
     RESULTS_TABLE_PARTITIONS,
 )
 
 QUEUE_TYPE_COL = "type" # Column in the files/queue table identifying each file's type.
+
+METADATA_COLUMNS = [f.name for f in schemas.METADATA_FIELDS]
+
+
+def write_file_decisions(df, uri):
+    """Write dashboard changes to existing metadata rows. Only the columns a
+    review may change are updated; the session frames carry helper columns,
+    so the write is limited to the table's own columns."""
+    cols = [c for c in METADATA_COLUMNS if c in df.columns]
+    io_ops.write_delta(
+        df=df[cols],
+        uri=uri,
+        key_cols=FILES_TABLE_MERGE_KEYS,
+        partition_by=FILES_TABLE_PARTITIONS,
+        table="metadata",
+        update_cols=FILES_TABLE_DASHBOARD_UPDATE_COLS,
+    )
+
+
+def resolve_duplicate_results(df):
+    """Results rows must be unique on RESULTS_TABLE_MERGE_KEYS. VAPER rows whose
+    assembly matched no summary reference have a blank `reference`; tell them
+    apart by the assembly file's stem (the rebuild uses the same rule). Anything
+    still repeated is reported and the submission stops, nothing written."""
+    df = df.copy()
+    df["reference"] = df["reference"].where(df["reference"].notna(), "").astype(str)
+    dup = df.duplicated(RESULTS_TABLE_MERGE_KEYS, keep=False)
+    fix = dup & (df["reference"] == "") & ("assembly" in df.columns)
+    if fix.any():
+        def stem(v):
+            paths = schemas.parse_path_list(v) if isinstance(v, (list, tuple, np.ndarray)) or not schemas.is_missing(v) else None
+            return data_processing.extract_stem(paths[0]) if isinstance(paths, list) and paths else ""
+        df.loc[fix, "reference"] = df.loc[fix, "assembly"].map(stem)
+    dup = df.duplicated(RESULTS_TABLE_MERGE_KEYS, keep=False)
+    if dup.any():
+        rows = df.loc[dup, RESULTS_TABLE_MERGE_KEYS].drop_duplicates().to_dict("records")
+        ui.push_message(
+            "Submission stopped: these results share the same id/run/reference, so they "
+            f"can't be saved as separate rows. Nothing was written.\n\n{rows}"
+        )
+        return None
+    return df
+
 
 # ============================================================================
 # State Management
@@ -66,20 +111,12 @@ def _submit_auto_inspected(df_unlisted):
         )
         return
 
-    now_iso = datetime.now(timezone.utc).isoformat()
     df_unlisted["inspected"] = True
     df_unlisted["inspected_by"] = user
-    df_unlisted["inspected_at"] = now_iso
-    # ensure bool really is bool (parquet/delta can get fussy)
-    df_unlisted["inspected"] = df_unlisted["inspected"].astype(bool)
+    df_unlisted["inspected_at"] = pd.Timestamp.now(tz="UTC")
 
     try:
-        io_ops.write_delta(
-            df=df_unlisted,
-            uri=f"s3://{source_bucket}/{FILES_PREFIX}/",
-            key_cols=FILES_TABLE_MERGE_KEYS,
-            partition_by=FILES_TABLE_PARTITIONS,
-        )
+        write_file_decisions(df_unlisted, f"s3://{source_bucket}/{FILES_PREFIX}")
     except Exception as e:
         ui.push_message(f"Failed to auto-submit unlisted types: {e}")
         st.exception(e)
@@ -526,18 +563,29 @@ def execute_submission():
                 ui.push_message("User must be defined!")
                 return
             try:
-                now_iso = datetime.now(timezone.utc).isoformat()
+                now = pd.Timestamp.now(tz="UTC")
 
                 # --- results log ---
-                df_results = df_edited[(df_edited["accept"]) | (df_edited["reject"])]
+                # Unticked boxes can come back as None/NA from the editor.
+                accept = df_edited["accept"].eq(True)
+                reject = df_edited["reject"].eq(True)
+                df_results = df_edited[accept | reject].copy()
                 if df_results.empty:
                     ui.push_message("Something went wrong!")
                     return
 
+                df_results["accept"] = accept[accept | reject]
+                df_results["reject"] = reject[accept | reject]
                 df_results["inspected_by"] = user
-                df_results["inspected_at"] = now_iso
-                df_results['status'] = df_results['accept'].apply(lambda x: 'accept' if x else 'reject')
-                df_results = df_results.astype("string")
+                df_results["inspected_at"] = now
+                df_results['status'] = df_results['accept'].map({True: 'accept', False: 'reject'})
+                # One row per result: `reference` separates VAPER's per-reference
+                # rows and is "" for every other workflow (part of the merge key).
+                if "reference" not in df_results.columns:
+                    df_results["reference"] = ""
+                df_results = resolve_duplicate_results(df_results)
+                if df_results is None:
+                    return
 
                 # --- files table: update inspected -> True ---
                 if df_decided.empty:
@@ -545,25 +593,21 @@ def execute_submission():
                     return
                 df_decided["inspected"] = True
                 df_decided["inspected_by"] = user
-                df_decided["inspected_at"] = now_iso
-
-                # ensure bool really is bool (parquet/delta can get fussy)
-                df_decided["inspected"] = df_decided["inspected"].astype(bool)
+                df_decided["inspected_at"] = now
 
                 # --- write changes to DB ---
+                # Results first: if the files write then fails, the files stay
+                # in the queue and a resubmission updates the same results rows
+                # (merge on the result's identity, not its file paths).
                 io_ops.write_delta(
-                    df=df_results, 
-                    uri=f"s3://{source_bucket}/{RESULTS_PREFIX}/",
+                    df=df_results,
+                    uri=f"s3://{source_bucket}/{RESULTS_PREFIX}",
                     key_cols=RESULTS_TABLE_MERGE_KEYS,
-                    partition_by=RESULTS_TABLE_PARTITIONS
+                    partition_by=RESULTS_TABLE_PARTITIONS,
+                    table="results",
                 )
 
-                io_ops.write_delta(
-                    df=df_decided,
-                    uri=f"s3://{source_bucket}/{FILES_PREFIX}/",
-                    key_cols=FILES_TABLE_MERGE_KEYS,
-                    partition_by=FILES_TABLE_PARTITIONS
-                )
+                write_file_decisions(df_decided, f"s3://{source_bucket}/{FILES_PREFIX}")
 
                 # --- celebrate! ---
                 st.success("Submission successful!")
@@ -640,12 +684,7 @@ def import_run():
         df["inspected_by"] = None
         df["inspected_at"] = None
 
-        io_ops.write_delta(
-            df=df,
-            uri=uri,
-            key_cols=FILES_TABLE_MERGE_KEYS,
-            partition_by=FILES_TABLE_PARTITIONS,
-        )
+        write_file_decisions(df, uri)
 
         check_queue()
     except Exception as e:

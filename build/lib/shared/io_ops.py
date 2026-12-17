@@ -14,6 +14,7 @@ import streamlit as st
 from botocore.exceptions import ClientError
 from deltalake import DeltaTable, write_deltalake
 
+from shared import schemas
 from shared.aws_ops import log_print
 
 try:
@@ -146,35 +147,57 @@ def write_delta(
     uri: str,
     key_cols: Optional[Iterable[str]] = None,
     partition_by: Optional[Iterable[str]] = None,
-    schema_mode: str = "merge",
+    schema_mode: Optional[str] = "merge",
     storage_options: Optional[dict] = None,
     max_retries: int = 5,
     retry_base_sleep: float = 1.0,
+    table: Optional[str] = None,
+    update_cols: Optional[Iterable[str]] = None,
 ) -> None:
     """
     Upsert/append a DataFrame to a Delta table at `uri`.
 
-    - Normalizes complex columns to JSON strings
-    - Creates table on first write (append)
-    - If `key_cols` are provided and present, perform MERGE (update/insert)
-      else append
-    - Retries MERGE on optimistic concurrency conflicts
-
-    Args:
-        df: DataFrame to write
-        uri: Delta table URI
-        key_cols: Columns to use as merge keys
-        partition_by: Columns to partition by
-        schema_mode: Schema evolution mode - "merge", "overwrite", or None
-        storage_options: Storage backend options (S3/GCS/Azure/etc.)
-        max_retries: Max retries for concurrent commit failures
-        retry_base_sleep: Base sleep in seconds for exponential backoff
+    - table="metadata" | "results": cast to that table's schema
+      (shared/schemas.py) and write with no schema evolution. Uncastable
+      values raise schemas.SchemaError before anything is written.
+      Without `table`, complex columns are normalized to JSON strings
+      (used by the Terra cache table).
+    - Creates the table on first write (append).
+    - With `key_cols`, MERGEs on them. A key column missing from `df`
+      raises (it used to fall back to append, creating duplicates).
+    - update_cols=None updates every column on a match; a list updates only
+      those columns; [] is insert-only (matched rows are left untouched).
+    - Retries MERGE on optimistic concurrency conflicts.
     """
     storage_options = storage_options or {}
     key_cols = list(key_cols) if key_cols else []
 
-    df = _normalize_lists_to_json_strings(df)
-    at = _to_arrow(df)
+    missing_keys = [c for c in key_cols if c not in df.columns]
+    if missing_keys:
+        raise ValueError(f"write_delta({uri}): merge key column(s) missing from data: {missing_keys}")
+
+    if table:
+        at = schemas.conform(df, table)
+        schema_mode = None
+    else:
+        df = _normalize_lists_to_json_strings(df)
+        at = _to_arrow(df)
+
+    # Repeated keys within one write: a MERGE either fails on them (existing
+    # target row) or inserts every copy (new row). Metadata batches can name
+    # the same file twice, so keep the last; results must be unique.
+    if key_cols:
+        keys = at.select(key_cols).to_pandas()
+        dup = keys.duplicated(keep="last")
+        if dup.any():
+            examples = keys[keys.duplicated(keep=False)].drop_duplicates().head(5).to_dict("records")
+            if table == "results":
+                raise ValueError(
+                    f"write_delta({uri}): {int(dup.sum())} row(s) repeat a merge key "
+                    f"{key_cols}; e.g. {examples}"
+                )
+            log_print(f"write_delta({uri}): dropping {int(dup.sum())} repeated row(s); e.g. {examples}")
+            at = at.filter(pa.array(~dup.to_numpy()))
 
     # Check if table exists
     try:
@@ -184,8 +207,7 @@ def write_delta(
         table_exists = False
 
     # Append if new table or no merge keys
-    should_append = not table_exists or not key_cols or not set(key_cols).issubset(df.columns)
-    if should_append:
+    if not table_exists or not key_cols:
         write_deltalake(
             uri,
             at,
@@ -198,16 +220,23 @@ def write_delta(
 
     # MERGE with retry on concurrent commit conflicts
     predicate = " AND ".join([f"target.{c} = source.{c}" for c in key_cols])
+    update_cols = None if update_cols is None else list(update_cols)
 
     for attempt in range(1, max_retries + 1):
         try:
-            (
-                DeltaTable(uri, storage_options=storage_options)
-                .merge(source=at, predicate=predicate, source_alias="source", target_alias="target")
-                .when_matched_update_all()
-                .when_not_matched_insert_all()
-                .execute()
+            merger = DeltaTable(uri, storage_options=storage_options).merge(
+                source=at,
+                predicate=predicate,
+                source_alias="source",
+                target_alias="target",
             )
+            if update_cols is None:
+                merger = merger.when_matched_update_all()
+            elif update_cols:
+                merger = merger.when_matched_update(
+                    updates={c: f"source.{c}" for c in update_cols}
+                )
+            merger.when_not_matched_insert_all().execute()
             return
 
         except Exception as e:

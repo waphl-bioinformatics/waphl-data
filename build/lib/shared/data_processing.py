@@ -10,6 +10,7 @@ import fsspec
 # =========================
 
 # ----- All Files Table -----
+# Column types live in shared/schemas.py (METADATA_FIELDS).
 FILES_TABLE_KEYS = [
     "id",
     "id_alt",
@@ -24,25 +25,22 @@ FILES_TABLE_KEYS = [
     "current",
     "inspected",
 ]
-FILES_TABLE_KEYS_MUTABLE = ["reportable", "inspected"]
+# Columns the dashboard may change after ingest. `type` is here because the
+# dashboard re-derives unclassified types from `origin`; as a merge key, a
+# re-typed row would be inserted again instead of updated.
+FILES_TABLE_KEYS_MUTABLE = ["reportable", "inspected", "type"]
 FILES_TABLE_MERGE_KEYS = [k for k in FILES_TABLE_KEYS if k not in FILES_TABLE_KEYS_MUTABLE]
+# What a dashboard decision updates on an existing row. Ingest updates nothing
+# (insert-only), so re-ingesting a run never resets `inspected`.
+FILES_TABLE_DASHBOARD_UPDATE_COLS = FILES_TABLE_KEYS_MUTABLE + ["inspected_by", "inspected_at"]
+FILES_TABLE_INGEST_UPDATE_COLS: list = []
 FILES_TABLE_PARTITIONS = ["workflow_alt", "reportable", "inspected", "type"]
 
 # ----- Results Table -----
-RESULTS_TABLE_KEYS = [
-    "id",
-    "id_alt",
-    "workflow_alt",
-    "run",
-    "filepaths",
-    "raw_reads",
-    "assembly",
-    "log",
-    "summary",
-    "status",
-]
-RESULTS_TABLE_KEYS_MUTABLE = ["status"]
-RESULTS_TABLE_MERGE_KEYS = [k for k in RESULTS_TABLE_KEYS if k not in RESULTS_TABLE_KEYS_MUTABLE]
+# Column types live in shared/schemas.py (RESULTS_FIELDS). One row per result:
+# a sample in a run, plus `reference` for workflows with one result per
+# reference (VAPER; "" for everything else).
+RESULTS_TABLE_MERGE_KEYS = ["id", "id_alt", "run", "workflow_alt", "reference"]
 RESULTS_TABLE_PARTITIONS = ["workflow_alt", "status"]
 
 # ----- Terra Cache -----
@@ -96,7 +94,7 @@ def assign_alt_workflow(workflow_str: Optional[str]) -> Optional[str]:
     if not workflow_str:
         return None
 
-    mapping = ("phoenix", "vaper", "mycosnp", "theiaprok", "recapp", "basespace")
+    mapping = ("phoenix", "vaper", "theiaprok", "recapp", "basespace")
     lowered = workflow_str.lower()
     for wf in mapping:
         if wf in lowered:

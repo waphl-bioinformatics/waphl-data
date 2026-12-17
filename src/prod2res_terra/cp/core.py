@@ -31,7 +31,7 @@ from google.cloud import storage as gcs_storage
 from botocore.exceptions import ClientError
 
 from prod2res_terra.utils import set_google_credentials
-from shared import io_ops, data_processing
+from shared import io_ops, data_processing, notify
 from shared.aws_ops import log_print, parse_uri, s3_file_exists
 
 # ============================================================================
@@ -79,6 +79,16 @@ TERRA_CACHE_TABLE_PARTITIONS = data_processing.TERRA_CACHE_TABLE_PARTITIONS
 def is_gs_uri(value):
     """Check if a value is a GCS URI string."""
     return isinstance(value, str) and value.startswith("gs://")
+
+
+def gs_uri_list(value):
+    """GCS URIs held by one Terra attribute: a single URI, or each URI in an
+    array attribute. Arrays used to be joined with ';' into one invalid URI."""
+    if is_gs_uri(value):
+        return [value]
+    if isinstance(value, (list, tuple)):
+        return [v for v in value if is_gs_uri(v)]
+    return []
 
 
 def all_gs_uris(seq):
@@ -216,10 +226,10 @@ def create_terra_table(entities, value_attrs, file_attrs):
             value_row[attr] = ""  # Placeholder for file columns
         value_rows.append(value_row)
         
-        # File row: only includes GCS URIs
+        # File row: list of GCS URIs per file attribute
         file_row = {"id": entity_id}
         for attr in file_attrs:
-            file_row[attr] = normalize_value(entity.get(attr))
+            file_row[attr] = gs_uri_list(entity.get(attr))
         file_rows.append(file_row)
     
     # Write value rows to CSV
@@ -301,30 +311,27 @@ def extract_reportable_columns(schema):
     return reportable
 
 
-def identify_run_level_files(file_rows, terra_table_path):
+def identify_run_level_files(file_rows):
     """
-    Identify run-level files (files that appear in all samples).
-    Returns dict of column_name -> gcs_uri for run-level files.
+    Identify run-level files: URIs that appear in two or more sample rows.
+    Returns {gcs_uri: column} for each shared URI (the column is used for
+    typing). Previously this kept one URI per column, silently dropping any
+    other shared files in that column, and skipped every sample's own file in
+    a column that held a shared one.
     """
-    file_counts = {}
-    
-    # Count occurrences of each file
+    counts = {}
+    column_of = {}
     for row in file_rows:
-        for key, value in row.items():
-            if key == "id" or not value:
+        row_uris = set()
+        for column, uris in row.items():
+            if column == "id":
                 continue
-            file_counts[value] = file_counts.get(value, 0) + 1
-    
-    # Files appearing more than once are run-level
-    run_files = {}
-    for row in file_rows:
-        for key, value in row.items():
-            if key == "id" or not value:
-                continue
-            if file_counts[value] >= 2:
-                run_files[key] = value
-    
-    return run_files
+            for uri in uris or []:
+                row_uris.add(uri)
+                column_of.setdefault(uri, column)
+        for uri in row_uris:  # count rows, not columns
+            counts[uri] = counts.get(uri, 0) + 1
+    return {uri: column_of[uri] for uri, n in counts.items() if n >= 2}
 
 
 def create_per_sample_terra_tables(terra_table_path):
@@ -378,47 +385,43 @@ def build_file_metadata(file_rows, terra_table_path, schema):
     Returns list of file metadata dicts with origin, destination, etc.
     """
     reportable = extract_reportable_columns(schema)
-    run_files = identify_run_level_files(file_rows, terra_table_path)
-    
-    # Add run-level files as a pseudo-row
-    file_rows.append(run_files)
-    
+    run_files = identify_run_level_files(file_rows)
+
+    def file_record(sample_id, column, gcs_uri):
+        filename = os.path.basename(gcs_uri)
+        dest_key = (
+            f"data/id={sample_id}/workflow={TERRA_WORKFLOW}/"
+            f"run={TERRA_SUBMISSIONENTITY}/file={filename}/"
+            f"timestamp={TERRA_SUBMISSIONTIME}/{filename}"
+        )
+        return {
+            'id': sample_id,
+            'workflow': TERRA_WORKFLOW,
+            'run': TERRA_SUBMISSIONENTITY,
+            'file': filename,
+            'timestamp': int(TERRA_SUBMISSIONTIME),
+            'origin': gcs_uri,
+            'current': f"s3://{DEST_BUCKET}/{dest_key}",
+            'reportable': column in reportable,
+            'type': reportable.get(column, 'other'),
+        }
+
     all_files = []
-    
-    # Process GCS files from file_rows
+
+    # Sample-level files (each sample's own URIs; shared ones are run-level)
     for row in file_rows:
         sample_id = row.get('id', '')
-        
-        for column, gcs_uri in row.items():
+        for column, uris in row.items():
             if column == 'id':
                 continue
-            
-            # Skip run-level files when processing sample rows
-            if sample_id and column in run_files:
-                continue
-            
-            if not gcs_uri:
-                continue
-            
-            filename = os.path.basename(gcs_uri)
-            dest_key = (
-                f"data/id={sample_id}/workflow={TERRA_WORKFLOW}/"
-                f"run={TERRA_SUBMISSIONENTITY}/file={filename}/"
-                f"timestamp={TERRA_SUBMISSIONTIME}/{filename}"
-            )
-            
-            all_files.append({
-                'id': sample_id,
-                'workflow': TERRA_WORKFLOW,
-                'run': TERRA_SUBMISSIONENTITY,
-                'file': filename,
-                'timestamp': int(TERRA_SUBMISSIONTIME),
-                'origin': gcs_uri,
-                'current': f"s3://{DEST_BUCKET}/{dest_key}",
-                'reportable': column in reportable,
-                'type': reportable.get(column, None)
-            })
-    
+            for gcs_uri in uris or []:
+                if gcs_uri not in run_files:
+                    all_files.append(file_record(sample_id, column, gcs_uri))
+
+    # Run-level files, once each
+    for gcs_uri, column in run_files.items():
+        all_files.append(file_record('', column, gcs_uri))
+
     # Add per-sample Terra tables
     per_sample_tables = create_per_sample_terra_tables(terra_table_path)
     
@@ -441,7 +444,7 @@ def build_file_metadata(file_rows, terra_table_path, schema):
             'origin': local_path,
             'current': f"s3://{DEST_BUCKET}/{dest_key}",
             'reportable': 'terra_table' in reportable,
-            'type': reportable.get('terra_table', None)
+            'type': reportable.get('terra_table', 'other')
         })
     
     log_print(f"Built metadata for {len(all_files)} files")
@@ -557,11 +560,14 @@ def transfer_files(file_metadata_list):
         df = pd.DataFrame(success_list)
         df = data_processing.clean_dataframe(df)
 
+        # Insert-only merge on the immutable keys: never resets `inspected`.
         io_ops.write_delta(
-            df=df, 
+            df=df,
             uri=f"s3://{DEST_BUCKET}/{FILES_PREFIX}",
-            key_cols=FILES_TABLE_KEYS,
-            partition_by=FILES_TABLE_PARTITIONS
+            key_cols=FILES_TABLE_MERGE_KEYS,
+            partition_by=FILES_TABLE_PARTITIONS,
+            table="metadata",
+            update_cols=data_processing.FILES_TABLE_INGEST_UPDATE_COLS,
             )
         
         log_print(f"Written {len(df):,} records to s3://{DEST_BUCKET}/{FILES_PREFIX}")
@@ -596,6 +602,29 @@ def write_cache_status(transfer_status):
     )
 
     log_print("Updated status in cache")
+
+
+# ============================================================================
+# Notification
+# ============================================================================
+
+def notify_submission(status, file_metadata, success_list, failure_list):
+    """Email the outcome of this submission's transfer."""
+    samples = {f['id'] for f in success_list if f.get('id')}
+    body = "\n\n".join(x for x in [
+        f"Terra submission transferred.\n\n"
+        f"Status:      {status}\n"
+        f"Workspace:   {TERRA_PROJECT}/{TERRA_WORKSPACE}\n"
+        f"Workflow:    {TERRA_WORKFLOW}\n"
+        f"Entity type: {TERRA_SUBMISSIONENTITY}\n"
+        f"Submission:  {TERRA_SUBMISSIONID}\n"
+        f"Samples:     {len(samples):,}\n"
+        f"Files:       {len(file_metadata):,} found, {len(success_list):,} recorded, "
+        f"{len(failure_list):,} failed",
+        notify.count_lines("Reportable files by type", notify.type_counts(success_list)),
+        notify.list_block("Failed transfers", (f['origin'] for f in failure_list)),
+    ] if x)
+    notify.publish(f"Terra transfer {status}: {TERRA_WORKFLOW} {TERRA_SUBMISSIONID[:8]}", body)
 
 
 # ============================================================================
@@ -639,6 +668,7 @@ def main():
     
     # Update cache
     write_cache_status(status)
+    notify_submission(status, file_metadata, success_list, failure_list)
     
     log_print("="*60)
     log_print(f"Transfer finished with status: {status}")

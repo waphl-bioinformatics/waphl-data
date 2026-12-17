@@ -8,12 +8,14 @@ import boto3
 import urllib.parse
 import concurrent.futures
 from botocore.exceptions import ClientError
+from boto3.s3.transfer import TransferConfig
 
 # ----- Global Setup (run once) ----- #
 DEST_BUCKET = os.environ.get('DEST_BUCKET')
 
 session = boto3.session.Session()
 s3 = session.client("s3")
+TRANSFER_CONFIG = TransferConfig(multipart_threshold=1024 ** 3, multipart_chunksize=256 * 1024 ** 2)
 
 # ----- Extract Records from SQS Event ----- #
 def log_print(msg):
@@ -54,10 +56,13 @@ def copy_object(record):
             "Bucket": record["SOURCE_BUCKET"],
             "Key": record["SOURCE_KEY"]
         }
-        s3.copy_object(
+        # Managed copy: switches to multipart above the threshold, so objects
+        # over 5 GB (the copy_object limit) copy too.
+        s3.copy(
             CopySource=copy_source,
             Bucket=record["DEST_BUCKET"],
-            Key=record["DEST_KEY"]
+            Key=record["DEST_KEY"],
+            Config=TRANSFER_CONFIG,
         )
         log_print(f"Copied {record['SOURCE_KEY']} from {record['SOURCE_BUCKET']} to {record['DEST_KEY']} in {record['DEST_BUCKET']}")
         return True, record
@@ -108,6 +113,16 @@ def handler(event, context):
     records, msgid = extract_record(event)
     copy_results = copy_objects_in_parallel(records, max_workers=3)
     log_failures(copy_results, f"errors/{msgid}.csv")
+
+    # Fail the invocation so SQS retries the batch (copies are idempotent) and,
+    # after maxReceiveCount, moves it to the DLQ, which raises an email alarm.
+    # Returning normally here used to delete the message with nothing retried.
+    failed = [r for ok, r in copy_results if not ok]
+    if failed:
+        raise RuntimeError(
+            f"{len(failed)} of {len(records)} copies failed in message {msgid}; "
+            f"see s3://{DEST_BUCKET}/errors/{msgid}.csv"
+        )
 
 # ----- Local Test Entry Point -----
 if __name__ == "__main__":

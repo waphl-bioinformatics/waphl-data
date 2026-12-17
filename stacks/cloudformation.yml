@@ -65,6 +65,22 @@ Parameters:
     Description: URI path to JSON file containing Google Cloud Storage credentials for the Terra.bio account in DestBucket
 
   #========================================================#
+  #           NOTIFICATIONS AND VALIDATION                 #
+  #========================================================#
+  TransferNotificationEmail:
+    Type: String
+    Default: ""
+    Description: Email address subscribed to transfer notifications (add more recipients to the topic later). Leave blank for none.
+  ValidationNotificationEmail:
+    Type: String
+    Default: ""
+    Description: Email address subscribed to validation summaries. Leave blank for none.
+  ValidationScheduleExpression:
+    Type: String
+    Default: cron(40 14 ? * MON *)
+    Description: When the results-bucket validation job runs (UTC). Default is Mondays 14:40 UTC (06:40 PST / 07:40 PDT).
+
+  #========================================================#
   #            INTERIM GBA EXPORT (TEMPORARY)             #
   #========================================================#
   # NOTE: TEMPORARY stop-gap. Exports a Delta table filtered
@@ -83,7 +99,74 @@ Parameters:
     Default: rate(2 hours)
     Description: "[TEMPORARY] Schedule on which the interim GBA CSV export runs"
 
+Conditions:
+  HasTransferEmail: !Not [!Equals [!Ref TransferNotificationEmail, ""]]
+  HasValidationEmail: !Not [!Equals [!Ref ValidationNotificationEmail, ""]]
+
 Resources:
+
+  #========================================================#
+  #                    NOTIFICATIONS                       #
+  #========================================================#
+  TransferNotificationsTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: !Sub "${AWS::StackName}-transfers"
+      DisplayName: waphl-data transfers
+
+  ValidationNotificationsTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: !Sub "${AWS::StackName}-validation"
+      DisplayName: waphl-data validation
+
+  TransferNotificationsSubscription:
+    Type: AWS::SNS::Subscription
+    Condition: HasTransferEmail
+    Properties:
+      TopicArn: !Ref TransferNotificationsTopic
+      Protocol: email
+      Endpoint: !Ref TransferNotificationEmail
+
+  ValidationNotificationsSubscription:
+    Type: AWS::SNS::Subscription
+    Condition: HasValidationEmail
+    Properties:
+      TopicArn: !Ref ValidationNotificationsTopic
+      Protocol: email
+      Endpoint: !Ref ValidationNotificationEmail
+
+  # EventBridge (Batch failures) and CloudWatch (DLQ alarm) publish to the topics.
+  NotificationsTopicPolicy:
+    Type: AWS::SNS::TopicPolicy
+    Properties:
+      Topics:
+        - !Ref TransferNotificationsTopic
+        - !Ref ValidationNotificationsTopic
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: AllowEventBridgeAndCloudWatch
+            Effect: Allow
+            Principal:
+              Service:
+                - events.amazonaws.com
+                - cloudwatch.amazonaws.com
+            Action: sns:Publish
+            Resource:
+              - !Ref TransferNotificationsTopic
+              - !Ref ValidationNotificationsTopic
+            Condition:
+              StringEquals:
+                aws:SourceAccount: !Ref AWS::AccountId
+          - Sid: AllowAccountPublish
+            Effect: Allow
+            Principal:
+              AWS: !Sub "arn:aws:iam::${AWS::AccountId}:root"
+            Action: sns:Publish
+            Resource:
+              - !Ref TransferNotificationsTopic
+              - !Ref ValidationNotificationsTopic
 
   #========================================================#
   #                    AWS TO AWS WORKFLOW                 #
@@ -146,6 +229,10 @@ Resources:
                 Action:
                   - sqs:SendMessage
                 Resource: !GetAtt GatherQueue.Arn
+              - Effect: Allow
+                Action:
+                  - sns:Publish
+                Resource: !Ref TransferNotificationsTopic
 
   GatherFunctionLambda:
     Type: AWS::Lambda::Function
@@ -161,6 +248,7 @@ Resources:
         Variables:
           QUEUE_URL: !Ref GatherQueue
           DEST_BUCKET: !Ref DestBucket
+          NOTIFY_TOPIC_ARN: !Ref TransferNotificationsTopic
 
   LambdaInvokePermission:
     Type: AWS::Lambda::Permission
@@ -188,8 +276,6 @@ Resources:
             key:
               - suffix: "Phoenix_Summary.tsv"
               - suffix: "VAPER-summary.csv"
-              - suffix: "pre-mycosnp-summary.csv"
-              - suffix: "fasttree_phylogeny.nh"
       Targets:
         - Arn: !GetAtt GatherFunctionLambda.Arn
           Id: LambdaTarget
@@ -253,6 +339,26 @@ Resources:
       EventSourceArn: !GetAtt GatherQueue.Arn
       FunctionName: !Ref CopyFunctionLambda
       Enabled: true
+
+  # Copy batches that failed 3 times land in the DLQ; email when that happens.
+  GatherDLQAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${AWS::StackName}-copy-failures"
+      AlarmDescription: !Sub "Nextflow file copies failed after retries. Messages are in ${GatherDLQ.QueueName}; per-file errors are under s3://${DestBucket}/errors/."
+      Namespace: AWS/SQS
+      MetricName: ApproximateNumberOfMessagesVisible
+      Dimensions:
+        - Name: QueueName
+          Value: !GetAtt GatherDLQ.QueueName
+      Statistic: Maximum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - !Ref TransferNotificationsTopic
 
   #========================================================#
   #                   TERRA TO AWS WORKFLOW                #
@@ -330,6 +436,10 @@ Resources:
                   - ecr:GetDownloadUrlForLayer
                   - ecr:BatchGetImage
                 Resource: !Sub "arn:aws:ecr:${AWS::Region}:${AWS::AccountId}:repository/${TerraCopyBatch}"
+              - Effect: Allow
+                Action:
+                  - sns:Publish
+                Resource: !Ref TransferNotificationsTopic
 
   TerraCopyBatchExecutionRole:
     Type: AWS::IAM::Role
@@ -369,6 +479,8 @@ Resources:
             Value: !Ref DestBucket
           - Name: GOOGLE_CLOUD_CREDENTIALS
             Value: !Ref GoogleCloudCredentials
+          - Name: NOTIFY_TOPIC_ARN
+            Value: !Ref TransferNotificationsTopic
         JobRoleArn: !GetAtt TerraCopyBatchRole.Arn
         ExecutionRoleArn: !GetAtt TerraCopyBatchExecutionRole.Arn
         LogConfiguration:
@@ -427,6 +539,12 @@ Resources:
                 Resource:
                   - !Sub "arn:aws:batch:${AWS::Region}:${AWS::AccountId}:job-definition/${TerraCopyBatch}:*"
                   - !Sub "arn:aws:batch:${AWS::Region}:${AWS::AccountId}:job-queue/${TerraCopyBatch}_queue"
+              # ListJobs has no resource-level permissions. Used to avoid
+              # resubmitting copy jobs that are still running.
+              - Effect: Allow
+                Action:
+                  - batch:ListJobs
+                Resource: "*"
               - Effect: Allow
                 Action:
                   - s3:ListBucket
@@ -461,6 +579,175 @@ Resources:
           GOOGLE_CLOUD_CREDENTIALS: !Ref GoogleCloudCredentials
           TERRA_WORKSPACES: !Ref TerraWorkspaces
           TERRA_PROJECT: !Ref TerraProject
+
+  # Terra copy jobs that crash never reach their own completion email.
+  TerraCopyJobFailedRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: !Sub "${TerraCopyBatch}_failed"
+      Description: Email when a Terra copy Batch job fails
+      EventPattern:
+        source:
+          - aws.batch
+        detail-type:
+          - Batch Job State Change
+        detail:
+          status:
+            - FAILED
+          jobQueue:
+            - !Ref TerraCopyBatchQueue
+          jobName:
+            - anything-but:
+                prefix: waphl-validation
+      Targets:
+        - Arn: !Ref TransferNotificationsTopic
+          Id: TerraCopyJobFailedTopic
+          InputTransformer:
+            InputPathsMap:
+              name: $.detail.jobName
+              id: $.detail.jobId
+              reason: $.detail.statusReason
+            InputTemplate: !Sub '"Terra copy Batch job <name> (<id>) FAILED: <reason>. Logs: /aws/batch/${TerraCopyBatch}"'
+
+  #========================================================#
+  #           SCHEDULED RESULTS-BUCKET VALIDATION          #
+  #========================================================#
+  # Runs `python -m validate` (src/validate) in the Terra copy image, which
+  # already contains the package and schemes, on the Terra Batch queue.
+  ValidationLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/aws/batch/${AWS::StackName}-validation"
+      RetentionInDays: 30
+
+  ValidationJobRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "${AWS::StackName}-validation-job"
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ecs-tasks.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: ValidationJobAccess
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - s3:ListBucket
+                Resource: !Sub "arn:aws:s3:::${DestBucket}"
+              - Effect: Allow
+                Action:
+                  - s3:GetObject
+                Resource: !Sub "arn:aws:s3:::${DestBucket}/*"
+              - Effect: Allow
+                Action:
+                  - s3:PutObject
+                Resource: !Sub "arn:aws:s3:::${DestBucket}/reports/validation/*"
+              - Effect: Allow
+                Action:
+                  - sns:Publish
+                Resource: !Ref ValidationNotificationsTopic
+
+  ValidationBatchJob:
+    Type: AWS::Batch::JobDefinition
+    Properties:
+      JobDefinitionName: !Sub "${AWS::StackName}-validation"
+      Type: container
+      PlatformCapabilities: [FARGATE]
+      Timeout:
+        AttemptDurationSeconds: 14400
+      ContainerProperties:
+        Image: !Sub "${AWS::AccountId}.dkr.ecr.${AWS::Region}.amazonaws.com/${TerraCopyBatch}:${TerraCopyBatchImageTag}"
+        Command: ["python", "-m", "validate", "--notify", "--exit-zero"]
+        ResourceRequirements:
+          - Type: VCPU
+            Value: "2"
+          - Type: MEMORY
+            Value: "8192"
+        Environment:
+          - Name: DEST_BUCKET
+            Value: !Ref DestBucket
+          - Name: SCHEMES_DIR
+            Value: /app/schemes
+          - Name: VALIDATION_TOPIC_ARN
+            Value: !Ref ValidationNotificationsTopic
+        JobRoleArn: !GetAtt ValidationJobRole.Arn
+        ExecutionRoleArn: !GetAtt TerraCopyBatchExecutionRole.Arn
+        LogConfiguration:
+          LogDriver: awslogs
+          Options:
+            awslogs-group: !Ref ValidationLogGroup
+            awslogs-region: !Ref AWS::Region
+            awslogs-stream-prefix: validation
+        NetworkConfiguration:
+          AssignPublicIp: ENABLED
+
+  ValidationScheduleRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "${AWS::StackName}-validation-schedule"
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: events.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: SubmitValidationJob
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - batch:SubmitJob
+                Resource:
+                  - !Ref ValidationBatchJob
+                  - !Ref TerraCopyBatchQueue
+
+  ValidationScheduleRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: !Sub "${AWS::StackName}-validation"
+      Description: Runs the results-bucket validation job and emails a summary
+      ScheduleExpression: !Ref ValidationScheduleExpression
+      State: ENABLED
+      Targets:
+        - Arn: !Ref TerraCopyBatchQueue
+          Id: ValidationBatchTarget
+          RoleArn: !GetAtt ValidationScheduleRole.Arn
+          BatchParameters:
+            JobDefinition: !Ref ValidationBatchJob
+            JobName: waphl-validation
+
+  ValidationJobFailedRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: !Sub "${AWS::StackName}-validation-failed"
+      Description: Email when the validation job itself fails (findings alone don't fail it)
+      EventPattern:
+        source:
+          - aws.batch
+        detail-type:
+          - Batch Job State Change
+        detail:
+          status:
+            - FAILED
+          jobName:
+            - prefix: waphl-validation
+      Targets:
+        - Arn: !Ref ValidationNotificationsTopic
+          Id: ValidationJobFailedTopic
+          InputTransformer:
+            InputPathsMap:
+              id: $.detail.jobId
+              reason: $.detail.statusReason
+            InputTemplate: !Sub '"Results-bucket validation job <id> FAILED: <reason>. Logs: /aws/batch/${AWS::StackName}-validation"'
 
   #========================================================#
   #            INTERIM GBA EXPORT (TEMPORARY)             #

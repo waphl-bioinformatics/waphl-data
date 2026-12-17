@@ -10,6 +10,8 @@ SUBNET_IDS=
 SECURITY_GROUP_IDS=
 TERRA_WORKSPACES=
 TERRA_PROJECT=
+TRANSFER_NOTIFICATION_EMAIL=
+VALIDATION_NOTIFICATION_EMAIL=
 
 
 cat <<EOF > parameters-prod2res.json
@@ -41,6 +43,14 @@ cat <<EOF > parameters-prod2res.json
   {
     "ParameterKey": "TerraProject",
     "ParameterValue": "${TERRA_PROJECT}"
+  },
+  {
+    "ParameterKey": "TransferNotificationEmail",
+    "ParameterValue": "${TRANSFER_NOTIFICATION_EMAIL}"
+  },
+  {
+    "ParameterKey": "ValidationNotificationEmail",
+    "ParameterValue": "${VALIDATION_NOTIFICATION_EMAIL}"
   },
   {
     "ParameterKey": "GatherFunctionImageTag",

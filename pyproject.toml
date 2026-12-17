@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "waphl-data"
-version = "2.1.4"
+version = "2.2.0"
 requires-python = ">=3.11"
 dependencies = [
     "streamlit>=1.55",
@@ -20,3 +20,6 @@ dependencies = [
     "tornado"
 
 ]
+
+[project.optional-dependencies]
+test = ["pytest>=8", "moto[s3,sns,sqs]>=5"]

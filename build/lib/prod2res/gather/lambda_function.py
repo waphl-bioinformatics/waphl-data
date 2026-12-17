@@ -12,7 +12,7 @@ from pathlib import Path
 import uuid
 from typing import Iterable, Dict, Set, Optional, Any, List, Tuple
 
-from shared import io_ops, data_processing, file_typing
+from shared import io_ops, data_processing, file_typing, notify
 from shared.file_typing import FilePatternMatcher, DEFAULT_TYPE
 
 # ----- Global Setup ----- #
@@ -28,6 +28,7 @@ SESSION_ID = str(uuid.uuid4().hex)
 RAW_PREFIX              = io_ops.RAW_PREFIX
 FILES_PREFIX            = io_ops.FILES_PREFIX
 FILES_TABLE_KEYS        = data_processing.FILES_TABLE_KEYS
+FILES_TABLE_MERGE_KEYS  = data_processing.FILES_TABLE_MERGE_KEYS
 FILES_TABLE_PARTITIONS  = data_processing.FILES_TABLE_PARTITIONS
 
 # ----- Utility ----- #
@@ -317,11 +318,15 @@ def push_meta(meta_rows: List[Dict[str, Any]]) -> None:
 
     df = data_processing.clean_dataframe(df)
 
+    # Insert-only merge on the immutable keys: re-triggering a run adds new
+    # files but never resets `inspected` on files that were already reviewed.
     io_ops.write_delta(
         df=df,
         uri=f"s3://{DEST_BUCKET}/{FILES_PREFIX}",
-        key_cols=FILES_TABLE_KEYS,
+        key_cols=FILES_TABLE_MERGE_KEYS,
         partition_by=FILES_TABLE_PARTITIONS,
+        table="metadata",
+        update_cols=data_processing.FILES_TABLE_INGEST_UPDATE_COLS,
     )
     log_print(f"Wrote {len(df)} rows to Delta: s3://{DEST_BUCKET}/{FILES_PREFIX}")
 
@@ -341,6 +346,27 @@ def send_to_sqs(jobs: List[Dict[str, str]], queue_url: str, batch_size: int = 10
         body = json.dumps(batch)
         resp = sqs.send_message(QueueUrl=queue_url, MessageBody=body)
         log_print(f"Sent batch: MessageId={resp.get('MessageId')} (size={len(batch)})")
+
+def notify_run(scheme: Dict[str, Any], run: str, run_prefix: str,
+               meta_rows: List[Dict[str, Any]], transfer_jobs: List[Dict[str, str]]) -> None:
+    """Email a summary of what this trigger queued for transfer."""
+    workflow = scheme.get("workflow") or ""
+    samples = {r["id"] for r in meta_rows if r.get("id")}
+    body = "\n\n".join(x for x in [
+        f"Nextflow run received for transfer.\n\n"
+        f"Workflow:  {workflow}\n"
+        f"Run:       {run}\n"
+        f"Source:    {run_prefix}\n"
+        f"Samples:   {len(samples):,}\n"
+        f"Files:     {len(meta_rows):,} total, "
+        f"{sum(bool(r.get('reportable')) for r in meta_rows):,} reportable\n"
+        f"Copies:    {len(transfer_jobs):,} queued, "
+        f"{len(meta_rows) - len(transfer_jobs):,} already in the results bucket",
+        notify.count_lines("Reportable files by type", notify.type_counts(meta_rows)),
+        "Copies run in the background. If any copy keeps failing, a separate "
+        "alert is sent when it reaches the dead-letter queue.",
+    ] if x)
+    notify.publish(f"Transfer queued: {workflow} {run} ({len(transfer_jobs)} files)", body)
 
 # ----- Lambda Handler ----- #
 def handler(event, context):
@@ -366,6 +392,8 @@ def handler(event, context):
             sys.exit(1)
     else:
         log_print("All files already exist at the destination. Nothing to transfer.")
+
+    notify_run(scheme, run_name, f"s3://{bucket}/{run_prefix}", meta_rows, transfer_jobs)
 
 # ----- Optional Local Test ----- #
 if __name__ == "__main__":

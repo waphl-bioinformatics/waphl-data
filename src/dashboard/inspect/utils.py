@@ -83,12 +83,15 @@ def extract_scheme_info():
 
     # Declared types, not matched types: an entry with a malformed pattern
     # should still count as an allowed type.
-    file_types = {
+    # Scheme order, deduped, then raw_reads. A set here made the results
+    # table's file columns come out in a different order each session.
+    file_types = list(dict.fromkeys(
         str(entry.get("type", "")).strip()
         for entry in defs
         if isinstance(entry, dict) and entry.get("type")
-    }
-    file_types.add(file_typing.READS_TYPE)
+    ))
+    if file_typing.READS_TYPE not in file_types:
+        file_types.append(file_typing.READS_TYPE)
 
     summary_cols = {
         str(k).lower(): (

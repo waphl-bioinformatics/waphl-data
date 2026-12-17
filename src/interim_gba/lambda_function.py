@@ -6,7 +6,9 @@ import boto3
 import pandas as pd
 from typing import Any
 
-from shared import io_ops
+import numpy as np
+
+from shared import io_ops, schemas
 
 # ----- Global Setup ----- #
 RES_BUCKET = os.environ.get("RES_BUCKET")
@@ -41,6 +43,23 @@ def read_table(uri: str, workflow_alt: str) -> pd.DataFrame:
     log_print(f"Rows read: {len(df)}")
     return df
 
+def to_legacy_text(df: pd.DataFrame) -> pd.DataFrame:
+    """Keep the CSV's text format now that the results table is typed:
+    file lists as Python list text (as v2.1 stored them), timestamps as ISO
+    8601, and integer columns without a trailing '.0' when they hold nulls."""
+    df = df.copy()
+    for f in schemas.RESULTS_FIELDS:
+        if f.name not in df.columns:
+            continue
+        col = df[f.name]
+        if f.type == schemas.STRING_LIST:
+            df[f.name] = col.map(lambda v: str([str(x) for x in v]) if isinstance(v, (list, tuple, np.ndarray)) else v)
+        elif f.type == schemas.TIMESTAMP:
+            df[f.name] = pd.to_datetime(col, utc=True).map(lambda t: t.isoformat() if pd.notna(t) else None)
+        elif f.type == schemas.INT64:
+            df[f.name] = pd.to_numeric(col, errors="coerce").astype("Int64")
+    return df
+
 def write_csv(df: pd.DataFrame, bucket: str, key: str) -> str:
     """Serialize a DataFrame to CSV and upload it to S3."""
     buf = io.StringIO()
@@ -60,7 +79,7 @@ def handler(event, context):
         sys.exit(1)
 
     try:
-        write_csv(df, RES_BUCKET, OUTPUT_KEY)
+        write_csv(to_legacy_text(df), RES_BUCKET, OUTPUT_KEY)
     except Exception as e:
         log_print(f"CSV write failed: {e}")
         sys.exit(1)
