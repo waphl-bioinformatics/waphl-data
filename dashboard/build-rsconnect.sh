@@ -5,18 +5,22 @@ rm -rf dashboard-build dist build
 # Copy dashboard files
 mkdir -p dashboard-build
 cp -r waphl-data/src/ waphl-data/dashboard/. dashboard-build/
+# Workflow schemes: the inspect and transfer pages read ./schemes relative to
+# the app directory (the Docker image copies them to /app/schemes the same way).
+cp -r waphl-data/schemes dashboard-build/schemes
 cat waphl-data/pyproject.toml \
   | grep -Ev 'firecloud|google' \
   | sed 's/requires = \["setuptools[^"]*"\]/requires = ["setuptools"]/' \
   > dashboard-build/pyproject.toml
 
-# Resolve a real Python binary from /opt first, then fall back to PATH
-PYTHON_BIN="$(
+# Python to build with. Set PYTHON_BIN to choose one (match the Python version
+# on Posit Connect); otherwise use the newest under /opt, then PATH.
+PYTHON_BIN="${PYTHON_BIN:-$(
   find /opt -type f -path '*/bin/python*' -executable 2>/dev/null \
     | grep -E '/bin/python([0-9]+(\.[0-9]+)?)?$' \
     | sort -V \
     | tail -n 1
-)"
+)}"
 
 if [ -z "${PYTHON_BIN}" ]; then
   PYTHON_BIN="$(command -v python3 || true)"
@@ -40,16 +44,12 @@ if ! "${PYTHON_BIN}" -m pip --version >/dev/null 2>&1; then
   exit 1
 fi
 
-# Ensure build is installed
-if ! "${PYTHON_BIN}" -m build --version >/dev/null 2>&1; then
-  echo "Installing Python package 'build'..."
-  "${PYTHON_BIN}" -m pip install build
-fi
-
-# Build the package inside dashboard-build
+# Build the wheel with `pip wheel`. It installs nothing into the interpreter,
+# so it works on Pythons you can't modify (uv-managed, system/PEP 668), and
+# needs no 'build' package.
 (
   cd dashboard-build
-  "${PYTHON_BIN}" -m build --wheel
+  "${PYTHON_BIN}" -m pip wheel --no-deps --wheel-dir dist .
 )
 
 # Point requirements.txt at the built wheel
