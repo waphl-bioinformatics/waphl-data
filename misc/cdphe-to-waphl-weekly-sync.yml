@@ -1,0 +1,445 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >-
+  Weekly GCS -> S3 transfer using an ECS Fargate task running "rclone sync".
+  The GCP application_default_credentials.json is read at runtime from an
+  existing S3 object whose path is supplied as a parameter. Networking
+  (minimal VPC) is created by this stack.
+
+# ---------------------------------------------------------------------------
+# Parameters
+# ---------------------------------------------------------------------------
+Parameters:
+
+  SourceGcsBucket:
+    Type: String
+    Description: >-
+      GCS source as bucket or bucket/path WITHOUT the gs:// scheme.
+      Example: my-gcs-bucket/exports
+    AllowedPattern: '^[^/].*'
+    ConstraintDescription: Do not include the gs:// prefix.
+
+  DestS3Bucket:
+    Type: String
+    Description: >-
+      Destination as bucket or bucket/prefix WITHOUT the s3:// scheme.
+      This bucket must already exist and be in the same region as this stack.
+      Example: my-dest-bucket/gcs-mirror
+    AllowedPattern: '^[^/].*'
+    ConstraintDescription: Do not include the s3:// prefix.
+
+  GcpAdcS3Path:
+    Type: String
+    Description: >-
+      S3 location of an existing application_default_credentials.json, as
+      bucket/key WITHOUT the s3:// scheme.
+      Example: my-secrets-bucket/gcp/application_default_credentials.json.
+      Do NOT put it under the DestS3Bucket prefix: "sync" would delete it.
+    AllowedPattern: '^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]/.+[^/]$'
+    ConstraintDescription: >-
+      Must be bucket/key (no s3:// prefix) and point to an object, not a folder.
+
+  GcpAdcS3Region:
+    Type: String
+    Default: ''
+    Description: >-
+      Region of the bucket holding the credentials file. Leave blank if it is
+      in the same region as this stack.
+
+  GcpAdcKmsKeyArn:
+    Type: String
+    Default: ''
+    Description: >-
+      Optional. ARN of the customer-managed KMS key, if the credentials object
+      is encrypted with SSE-KMS. Leave blank for SSE-S3 (AES256) or the
+      AWS-managed aws/s3 key.
+
+  ScheduleExpression:
+    Type: String
+    Default: cron(0 10 ? * SUN *)
+    Description: >-
+      When to run. Times are UTC. Default = every Sunday 10:00 UTC (02:00 PST).
+      Use a cron(...) or rate(...) expression.
+
+  RcloneCommand:
+    Type: String
+    Default: sync
+    AllowedValues: [sync, copy]
+    Description: >-
+      "sync" makes the destination match the source and DELETES objects in the
+      destination that are not in the source. "copy" only adds/updates, never deletes.
+
+  TaskCpu:
+    Type: String
+    Default: '1024'
+    AllowedValues: ['256', '512', '1024', '2048', '4096']
+    Description: Fargate task CPU units (1024 = 1 vCPU).
+
+  TaskMemory:
+    Type: String
+    Default: '2048'
+    Description: Fargate task memory (MiB). Must be valid for the chosen CPU.
+
+  RcloneImage:
+    Type: String
+    Default: rclone/rclone:latest
+    Description: Container image that provides the rclone binary.
+
+  LogRetentionDays:
+    Type: Number
+    Default: 30
+    Description: CloudWatch Logs retention for the task logs.
+
+  NotificationEmail:
+    Type: String
+    Description: >-
+      Email address notified after each run. SNS sends a one-time confirmation
+      link to this address; you must click it before any emails are delivered.
+    AllowedPattern: '^[^@\s]+@[^@\s]+\.[^@\s]+$'
+    ConstraintDescription: Must be a valid email address.
+
+# ---------------------------------------------------------------------------
+# Conditions
+# ---------------------------------------------------------------------------
+Conditions:
+  HasAdcKmsKey: !Not [!Equals [!Ref GcpAdcKmsKeyArn, '']]
+  HasAdcRegion: !Not [!Equals [!Ref GcpAdcS3Region, '']]
+
+# ---------------------------------------------------------------------------
+# Resources
+# ---------------------------------------------------------------------------
+Resources:
+
+  # ----- Networking (minimal public VPC so Fargate can reach GCS and S3) -----
+  Vpc:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: 10.0.0.0/16
+      EnableDnsSupport: true
+      EnableDnsHostnames: true
+      Tags:
+        - Key: Name
+          Value: !Sub '${AWS::StackName}-vpc'
+
+  InternetGateway:
+    Type: AWS::EC2::InternetGateway
+
+  VpcGatewayAttachment:
+    Type: AWS::EC2::VPCGatewayAttachment
+    Properties:
+      VpcId: !Ref Vpc
+      InternetGatewayId: !Ref InternetGateway
+
+  PublicSubnet1:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      CidrBlock: 10.0.0.0/24
+      AvailabilityZone: !Select [0, !GetAZs '']
+      MapPublicIpOnLaunch: true
+
+  PublicSubnet2:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      CidrBlock: 10.0.1.0/24
+      AvailabilityZone: !Select [1, !GetAZs '']
+      MapPublicIpOnLaunch: true
+
+  PublicRouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref Vpc
+
+  PublicRoute:
+    Type: AWS::EC2::Route
+    DependsOn: VpcGatewayAttachment
+    Properties:
+      RouteTableId: !Ref PublicRouteTable
+      DestinationCidrBlock: 0.0.0.0/0
+      GatewayId: !Ref InternetGateway
+
+  Subnet1RouteAssoc:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      RouteTableId: !Ref PublicRouteTable
+      SubnetId: !Ref PublicSubnet1
+
+  Subnet2RouteAssoc:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      RouteTableId: !Ref PublicRouteTable
+      SubnetId: !Ref PublicSubnet2
+
+  TaskSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Egress-only SG for the rclone Fargate task
+      VpcId: !Ref Vpc
+      SecurityGroupEgress:
+        - IpProtocol: -1
+          CidrIp: 0.0.0.0/0
+          Description: Allow all outbound (HTTPS to GCS and S3)
+
+  # ----- Logs -----
+  LogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/ecs/${AWS::StackName}-gcs-sync'
+      RetentionInDays: !Ref LogRetentionDays
+
+  # ----- ECS cluster + roles + task definition -----
+  EcsCluster:
+    Type: AWS::ECS::Cluster
+    Properties:
+      ClusterName: !Sub '${AWS::StackName}-cluster'
+
+  TaskExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: ecs-tasks.amazonaws.com }
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AmazonECSTaskExecutionRolePolicy
+
+  TaskRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: ecs-tasks.amazonaws.com }
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: rclone-s3-access
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              # Read the one credentials object (bucket/key maps directly onto the ARN)
+              - Effect: Allow
+                Action: [s3:GetObject]
+                Resource: !Sub 'arn:aws:s3:::${GcpAdcS3Path}'
+              # Decrypt it, if it is SSE-KMS encrypted with a customer-managed key
+              - !If
+                - HasAdcKmsKey
+                - Effect: Allow
+                  Action: [kms:Decrypt]
+                  Resource: !Ref GcpAdcKmsKeyArn
+                - !Ref AWS::NoValue
+              # Read/write the destination bucket (DeleteObject needed for "sync")
+              - Effect: Allow
+                Action: [s3:ListBucket, s3:GetBucketLocation]
+                Resource: !Sub
+                  - 'arn:aws:s3:::${B}'
+                  - { B: !Select [0, !Split ['/', !Ref DestS3Bucket]] }
+              - Effect: Allow
+                Action: [s3:GetObject, s3:PutObject, s3:DeleteObject]
+                Resource: !Sub
+                  - 'arn:aws:s3:::${B}/*'
+                  - { B: !Select [0, !Split ['/', !Ref DestS3Bucket]] }
+
+  SyncTaskDefinition:
+    Type: AWS::ECS::TaskDefinition
+    Properties:
+      Family: !Sub '${AWS::StackName}-gcs-sync'
+      RequiresCompatibilities: [FARGATE]
+      NetworkMode: awsvpc
+      Cpu: !Ref TaskCpu
+      Memory: !Ref TaskMemory
+      ExecutionRoleArn: !GetAtt TaskExecutionRole.Arn
+      TaskRoleArn: !GetAtt TaskRole.Arn
+      ContainerDefinitions:
+        - Name: rclone
+          Image: !Ref RcloneImage
+          EntryPoint: ['/bin/sh', '-c']
+          Command:
+            - >-
+              set -e;
+              echo "Fetching credentials from s3://${CREDS_S3_PATH} ...";
+              rclone copyto "creds:${CREDS_S3_PATH}" "$GOOGLE_APPLICATION_CREDENTIALS";
+              echo "Starting ${RCLONE_CMD} ${SOURCE} -> ${DEST}";
+              rclone ${RCLONE_CMD} "gcs:${SOURCE}" "aws:${DEST}"
+              --fast-list --transfers 8 --checkers 16 --stats-one-line --stats 30s -v;
+              echo "Done.";
+              rm -f "$GOOGLE_APPLICATION_CREDENTIALS"
+          Environment:
+            # GCS remote (named "gcs") via Application Default Credentials file
+            - { Name: RCLONE_CONFIG_GCS_TYPE, Value: 'google cloud storage' }
+            - { Name: RCLONE_CONFIG_GCS_ENV_AUTH, Value: 'true' }
+            - { Name: GOOGLE_APPLICATION_CREDENTIALS, Value: '/tmp/adc.json' }
+            # S3 remote (named "aws") for the destination, via the task IAM role
+            - { Name: RCLONE_CONFIG_AWS_TYPE, Value: 's3' }
+            - { Name: RCLONE_CONFIG_AWS_PROVIDER, Value: 'AWS' }
+            - { Name: RCLONE_CONFIG_AWS_ENV_AUTH, Value: 'true' }
+            - { Name: RCLONE_CONFIG_AWS_REGION, Value: !Ref 'AWS::Region' }
+            # S3 remote (named "creds") for the credentials file; may be in another region
+            - { Name: RCLONE_CONFIG_CREDS_TYPE, Value: 's3' }
+            - { Name: RCLONE_CONFIG_CREDS_PROVIDER, Value: 'AWS' }
+            - { Name: RCLONE_CONFIG_CREDS_ENV_AUTH, Value: 'true' }
+            - Name: RCLONE_CONFIG_CREDS_REGION
+              Value: !If [HasAdcRegion, !Ref GcpAdcS3Region, !Ref 'AWS::Region']
+            - { Name: CREDS_S3_PATH, Value: !Ref GcpAdcS3Path }
+            - { Name: SOURCE, Value: !Ref SourceGcsBucket }
+            - { Name: DEST, Value: !Ref DestS3Bucket }
+            - { Name: RCLONE_CMD, Value: !Ref RcloneCommand }
+          LogConfiguration:
+            LogDriver: awslogs
+            Options:
+              awslogs-group: !Ref LogGroup
+              awslogs-region: !Ref 'AWS::Region'
+              awslogs-stream-prefix: rclone
+
+  # ----- Weekly schedule (EventBridge rule -> ECS RunTask) -----
+  EventsInvokeRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: events.amazonaws.com }
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: run-task
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: ecs:RunTask
+                Resource: !Ref SyncTaskDefinition
+                Condition:
+                  ArnEquals:
+                    ecs:cluster: !GetAtt EcsCluster.Arn
+              - Effect: Allow
+                Action: iam:PassRole
+                Resource:
+                  - !GetAtt TaskExecutionRole.Arn
+                  - !GetAtt TaskRole.Arn
+
+  WeeklyScheduleRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Description: !Sub 'Weekly GCS->S3 rclone sync for ${AWS::StackName}'
+      ScheduleExpression: !Ref ScheduleExpression
+      State: ENABLED
+      Targets:
+        - Id: FargateSyncTarget
+          Arn: !GetAtt EcsCluster.Arn
+          RoleArn: !GetAtt EventsInvokeRole.Arn
+          EcsParameters:
+            TaskDefinitionArn: !Ref SyncTaskDefinition
+            TaskCount: 1
+            LaunchType: FARGATE
+            PlatformVersion: LATEST
+            NetworkConfiguration:
+              AwsVpcConfiguration:
+                AssignPublicIp: ENABLED
+                Subnets: [!Ref PublicSubnet1, !Ref PublicSubnet2]
+                SecurityGroups: [!Ref TaskSecurityGroup]
+
+  # ----- Email notifications (SNS + two EventBridge rules) -----
+  NotificationTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      DisplayName: !Sub '${AWS::StackName} GCS-S3 sync'
+
+  NotificationSubscription:
+    Type: AWS::SNS::Subscription
+    Properties:
+      TopicArn: !Ref NotificationTopic
+      Protocol: email
+      Endpoint: !Ref NotificationEmail
+
+  NotificationTopicPolicy:
+    Type: AWS::SNS::TopicPolicy
+    Properties:
+      Topics: [!Ref NotificationTopic]
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: AllowEventBridgePublish
+            Effect: Allow
+            Principal: { Service: events.amazonaws.com }
+            Action: sns:Publish
+            Resource: !Ref NotificationTopic
+
+  # Fires only when the container exits 0 (sync succeeded)
+  SyncSuccessRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Description: !Sub 'Notify success for ${AWS::StackName}'
+      State: ENABLED
+      EventPattern:
+        source: [aws.ecs]
+        detail-type: ['ECS Task State Change']
+        detail:
+          clusterArn: [!GetAtt EcsCluster.Arn]
+          group: [!Sub 'family:${AWS::StackName}-gcs-sync']
+          lastStatus: [STOPPED]
+          containers:
+            exitCode: [0]
+      Targets:
+        - Id: NotifySuccess
+          Arn: !Ref NotificationTopic
+          InputTransformer:
+            InputPathsMap:
+              time: '$.time'
+              task: '$.detail.taskArn'
+            InputTemplate: '"GCS -> S3 weekly sync SUCCEEDED at <time>. Task: <task>."'
+
+  # Fires when the container exits non-zero (sync failed)
+  SyncFailureRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Description: !Sub 'Notify failure for ${AWS::StackName}'
+      State: ENABLED
+      EventPattern:
+        source: [aws.ecs]
+        detail-type: ['ECS Task State Change']
+        detail:
+          clusterArn: [!GetAtt EcsCluster.Arn]
+          group: [!Sub 'family:${AWS::StackName}-gcs-sync']
+          lastStatus: [STOPPED]
+          containers:
+            exitCode: [{'anything-but': 0}]
+      Targets:
+        - Id: NotifyFailure
+          Arn: !Ref NotificationTopic
+          InputTransformer:
+            InputPathsMap:
+              time: '$.time'
+              task: '$.detail.taskArn'
+              reason: '$.detail.stoppedReason'
+            InputTemplate: '"GCS -> S3 weekly sync FAILED at <time>. Task: <task>. Reason: <reason>. Check the CloudWatch log group for details."'
+
+# ---------------------------------------------------------------------------
+# Outputs
+# ---------------------------------------------------------------------------
+Outputs:
+  ClusterName:
+    Description: ECS cluster running the sync task
+    Value: !Ref EcsCluster
+  TaskDefinition:
+    Description: Task definition ARN
+    Value: !Ref SyncTaskDefinition
+  TaskRoleArn:
+    Description: >-
+      Task role that reads the credentials file. Grant it access in the bucket
+      policy if the credentials bucket is in another AWS account.
+    Value: !GetAtt TaskRole.Arn
+  LogGroupName:
+    Description: CloudWatch log group for run output
+    Value: !Ref LogGroup
+  NotificationTopicArn:
+    Description: SNS topic that emails run results
+    Value: !Ref NotificationTopic
+  ManualRunCommand:
+    Description: Run the transfer on demand
+    Value: !Sub >-
+      aws ecs run-task --cluster ${EcsCluster} --launch-type FARGATE
+      --task-definition ${SyncTaskDefinition}
+      --network-configuration "awsvpcConfiguration={subnets=[${PublicSubnet1}],securityGroups=[${TaskSecurityGroup}],assignPublicIp=ENABLED}"
