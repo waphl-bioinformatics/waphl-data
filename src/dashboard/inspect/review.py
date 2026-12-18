@@ -206,6 +206,9 @@ def display_frame(rows: list, show_files: bool) -> tuple:
         if lc in b.columns and b[lc].notna().any():
             add(lc, b[lc], st.column_config.LinkColumn(label, display_text="Open"))
 
+    if "_derived" in b.columns and b["_derived"].astype(str).str.strip().ne("").any():
+        add("_derived", b["_derived"], st.column_config.TextColumn(
+            "Derived", help="File types filled in from earlier reviews of the same run"))
     add("id", b["id"], st.column_config.TextColumn("id"))
     if show_files:
         for ft in st.session_state.get("inspect_reportable_file_types", []):

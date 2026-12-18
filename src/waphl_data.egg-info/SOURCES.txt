@@ -53,7 +53,9 @@ src/waphl_data.egg-info/top_level.txt
 tests/test_copy_lambda.py
 tests/test_dashboard_flow.py
 tests/test_dashboard_helpers.py
+tests/test_dashboard_shared_files.py
 tests/test_notify_and_export.py
+tests/test_retrigger_terra.py
 tests/test_schemas.py
 tests/test_terra_cp.py
 tests/test_write_delta.py

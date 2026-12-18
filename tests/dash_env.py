@@ -39,6 +39,9 @@ def start_server():
     from moto.server import ThreadedMotoServer
     srv = ThreadedMotoServer(port=PORT, verbose=False)
     srv.start()
+    # moto keeps its state in-process across server restarts: start every test clean.
+    import urllib.request
+    urllib.request.urlopen(urllib.request.Request(f"http://127.0.0.1:{PORT}/moto-api/reset", method="POST"))
     return srv
 
 

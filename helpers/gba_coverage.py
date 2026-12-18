@@ -12,6 +12,10 @@ matched in tiers, stopping at the first tier that finds the sample:
   3 accession    same lab accession found inside both ids
                  (####JQ-#####, WA#######)
 
+The GBA row's run comes from the run column if there is one; otherwise (or
+when it is blank) it is taken from the "run=<name>" segment of the assembly,
+fastq_1 or fastq_2 path. It is reported as gba_run (with gba_run_source).
+
 A match in the same run is "matched"; the sample found only under another run
 is "other_run" (it exists, but not for that run). Rows matching nothing are
 "unmatched" and get up to 3 close-but-not-equal suggestions for review; those
@@ -45,6 +49,8 @@ RESULTS_PREFIX = "tables/results"
 GBA_KEY = "tables/gba.csv"
 ID_COL_CANDIDATES = ["id_alt", "id", "sample", "sample_id", "wgs_id", "seq_id"]
 RUN_COL_CANDIDATES = ["run", "run_id", "sequencing_run"]
+PATH_COL_CANDIDATES = ["assembly", "fastq_1", "fastq_2"]
+RUN_IN_PATH_RX = re.compile(r"(?:^|/)run=([^/]+)", re.I)
 ACCESSION_RX = [re.compile(r"\d{4}JQ-\d{5}", re.I), re.compile(r"WA\d{7}", re.I)]
 REPLICATE_RX = re.compile(r"_T\d+$", re.I)
 BLANK = {"", "nan", "none", "null", "<na>", "na"}
@@ -72,6 +78,15 @@ def normalized(v: str, run: str = "") -> set:
 
 def accessions(v: str) -> set:
     return {m.group(0).upper() for rx in ACCESSION_RX for m in rx.finditer(v)}
+
+
+def run_from_paths(row, path_cols) -> str:
+    """First 'run=<name>' found in the assembly / fastq_1 / fastq_2 paths."""
+    for c in path_cols:
+        m = RUN_IN_PATH_RX.search(clean(row.get(c)))
+        if m:
+            return m.group(1)
+    return ""
 
 
 # ---------- inputs ----------
@@ -135,11 +150,15 @@ class ResultsIndex:
 
 
 # ---------- main ----------
-def check(gba: pd.DataFrame, res: pd.DataFrame, id_cols, run_col) -> pd.DataFrame:
+def check(gba: pd.DataFrame, res: pd.DataFrame, id_cols, run_col, path_cols=()) -> pd.DataFrame:
     idx = ResultsIndex(res)
     out = []
     for _, g in gba.iterrows():
         run = clean(g.get(run_col)) if run_col else ""
+        run_source = "column" if run else ""
+        if not run:
+            run = run_from_paths(g, path_cols)
+            run_source = "path" if run else ""
         # Prefer id_alt-style columns first; split v2.0 ';'-joined ids. When a
         # row has both, keep only joined parts that belong to the same sample,
         # so a joined id can't "match" via another sample's part.
@@ -154,8 +173,8 @@ def check(gba: pd.DataFrame, res: pd.DataFrame, id_cols, run_col) -> pd.DataFram
         candidates = list(dict.fromkeys(candidates))
 
         rec = {f"gba_{c}": g.get(c, "") for c in id_cols}
-        if run_col:
-            rec["gba_run"] = run
+        rec["gba_run"] = run
+        rec["gba_run_source"] = run_source
         if not candidates:
             out.append({**rec, "status": "no_id_in_gba", "tier": ""})
             continue
@@ -201,6 +220,8 @@ def main(argv=None) -> int:
     run_col = None if (a.run_col or "").lower() == "none" else (pick_cols(gba, [a.run_col] if a.run_col else None,
                                                                            RUN_COL_CANDIDATES) or [None])[0]
 
+    path_cols = pick_cols(gba, None, PATH_COL_CANDIDATES)
+
     dt = DeltaTable(f"{base}/{RESULTS_PREFIX}")
     filters = None if a.workflow_alt == "all" else [("workflow_alt", "=", a.workflow_alt)]
     try:
@@ -213,12 +234,17 @@ def main(argv=None) -> int:
         if c not in res.columns:
             res[c] = ""
 
-    report = check(gba, res, id_cols, run_col)
+    report = check(gba, res, id_cols, run_col, path_cols)
     report.to_csv(a.out, index=False)
 
     counts = report["status"].value_counts()
     tiers = report.loc[report["status"].isin(["matched", "other_run"]), "tier"].value_counts()
-    print(f"GBA rows: {len(gba):,} (id columns: {id_cols}, run column: {run_col})")
+    print(f"GBA rows: {len(gba):,} (id columns: {id_cols}, run column: {run_col}, "
+          f"run from paths: {path_cols or 'none'})")
+    src = report["gba_run_source"].value_counts()
+    print(f"Run found for {int(src.sum()):,} rows "
+          f"(column {int(src.get('column', 0)):,}, path {int(src.get('path', 0)):,}); "
+          f"no run: {int((report['gba_run_source'] == '').sum()):,}")
     print(f"Results rows compared: {len(res):,} (workflow_alt: {a.workflow_alt})\n")
     for s in ("matched", "other_run", "unmatched", "no_id_in_gba"):
         print(f"  {s:<13}{int(counts.get(s, 0)):>8,}")
@@ -226,7 +252,7 @@ def main(argv=None) -> int:
         print("\n  matched by: " + ", ".join(f"{t} {n:,}" for t, n in tiers.items()))
     unmatched = report[report["status"] == "unmatched"]
     if len(unmatched):
-        cols = [c for c in report.columns if c.startswith("gba_")] + ["suggestions"]
+        cols = [c for c in report.columns if c.startswith("gba_") and c != "gba_run_source"] + ["suggestions"]
         print(f"\nFirst {min(20, len(unmatched))} unmatched:")
         print(unmatched[cols].head(20).to_string(index=False))
     print(f"\nPer-row report: {a.out}")

@@ -149,16 +149,8 @@ def build_rows() -> pd.DataFrame:
     if st.session_state.get("inspect_workflow") == "vaper":
         missing_by_sample = wsf.vaper_drop_unexpected_missing(missing_by_sample, df_grouped)
 
-    warnings = [
-        f"{sid!r}: {', '.join(missing)}"
-        for (sid, _, _), missing in missing_by_sample.items()
-        if missing
-    ]
-    if warnings:
-        ui.push_message(
-            "Some samples are missing reportable file types:\n\n" + "\n\n".join(warnings),
-            type="warning",
-        )
+    # Gaps are reported after derive_missing_files() has tried to fill them.
+    st.session_state["build_missing"] = {k: v for k, v in missing_by_sample.items() if v}
 
     # Per-sample files the gather step couldn't assign to a sample. They are no
     # longer spread across samples, so surface them instead of dropping silently.
@@ -176,6 +168,91 @@ def build_rows() -> pd.DataFrame:
         )
 
     st.session_state["df_grouped"] = df_grouped
+
+def _exists(path: str, cache: dict) -> bool:
+    if path not in cache:
+        import boto3
+        from botocore.exceptions import ClientError
+        bucket, _, key = str(path)[5:].partition("/") if str(path).startswith("s3://") else ("", "", "")
+        try:
+            boto3.client("s3").head_object(Bucket=bucket, Key=key)
+            cache[path] = True
+        except (ClientError, ValueError):
+            cache[path] = False
+    return cache[path]
+
+
+def derive_missing_files():
+    """Fill file types a row is missing from the same run's already-reviewed files.
+
+    build_rows() only sees queued files. A sample whose reads were reviewed in an
+    earlier session (or a run whose summary already left the queue) gets an
+    empty cell. Here the workflow's metadata (st.session_state.df_workflow_files,
+    reviewed rows only) is searched for the same run and type: the sample's own
+    files first, then the run's shared files for types that can be shared.
+    The newest copy of each source file is used, the object must exist, and a
+    run with two different summary files is left blank rather than guessed.
+    Filled cells are listed per sample in st.session_state.derived_files.
+    """
+    df = st.session_state.get("df_grouped")
+    missing = st.session_state.get("build_missing", {})
+    df_all = st.session_state.get("df_workflow_files")
+    derived, notes = {}, []
+
+    if missing and isinstance(df, pd.DataFrame) and isinstance(df_all, pd.DataFrame) and not df_all.empty:
+        cand = df_all[df_all["inspected"].astype(bool)].copy()
+        for c in ("id_alt", "run", "type", "origin", "current"):
+            cand[c] = cand[c].where(cand[c].notna(), "").astype(str).str.strip()
+        sort_col = "timestamp" if "timestamp" in cand.columns else None
+        if sort_col:
+            cand = cand.sort_values(sort_col, kind="stable")
+        cand = cand.drop_duplicates(["run", "origin"], keep="last")   # newest copy of each source file
+        lookup = {k: g["current"].tolist() for k, g in cand.groupby(["run", "type", "id_alt"])}
+        exists_cache = {}
+
+        pos = {(r.id, r.id_alt, r.run): i for i, r in df.iterrows()}
+        for (sid, id_alt, run), types in list(missing.items()):
+            i = pos.get((sid, id_alt, run))
+            if i is None:
+                continue
+            still = []
+            for ft in types:
+                paths = lookup.get((run, ft, id_alt), [])
+                if not paths and ft not in SAMPLE_SCOPED_TYPES:
+                    paths = lookup.get((run, ft, ""), [])
+                paths = [p for p in dict.fromkeys(paths) if p]
+                if ft == "summary" and len(paths) > 1:
+                    notes.append(f"{sid!r} (run {run!r}): {len(paths)} different summary files in earlier "
+                                 "reviews; left blank rather than guessing.")
+                    still.append(ft)
+                    continue
+                present = [p for p in paths if _exists(p, exists_cache)]
+                if paths and not present:
+                    notes.append(f"{sid!r} (run {run!r}): earlier {ft} file(s) are recorded but missing from "
+                                 f"the bucket ({paths[0]}); run helpers/recopy_missing.py.")
+                if not present:
+                    still.append(ft)
+                    continue
+                df.at[i, ft] = present[0] if ft == "summary" else present
+                derived.setdefault((sid, id_alt, run), []).append(ft)
+            if still:
+                missing[(sid, id_alt, run)] = still
+            else:
+                missing.pop((sid, id_alt, run), None)
+        st.session_state["df_grouped"] = df
+
+    st.session_state["derived_files"] = derived
+    if derived:
+        n_files = sum(len(v) for v in derived.values())
+        ui.push_message(f"Filled {n_files} missing file type(s) for {len(derived)} sample(s) from earlier "
+                        "reviews of the same run (see the Derived column).", type="warning")
+    for n in notes:
+        ui.push_message(n, type="warning")
+    warnings = [f"{sid!r}: {', '.join(m)}" for (sid, _, _), m in missing.items() if m]
+    if warnings:
+        ui.push_message("Some samples are missing reportable file types:\n\n" + "\n\n".join(warnings),
+                        type="warning")
+
 
 def add_summary_columns():
     """Add summary columns to the grouped frame."""
@@ -341,6 +418,7 @@ def main():
         return
 
     build_rows()
+    derive_missing_files()
     add_summary_columns()
     apply_qc()
     order_df()

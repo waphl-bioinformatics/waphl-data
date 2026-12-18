@@ -160,7 +160,58 @@ QUEUE_STATE_KEYS = (
     "df_queue", "df_to_process", "df_processed", "df_inspect", "df_edited", "df_grouped", "df_results",
     "df_decided", "df_undecided", "queue_selected_mask", "submit_requested", "review_base", "review_current",
     "review_ver", "review_sig", "review_view", "excel_preview", "queue_pick",
+    "df_workflow_files", "derived_files", "build_missing", "shared_kept",
 )
+
+
+def _blank(s: pd.Series) -> pd.Series:
+    return s.isna() | s.astype(str).str.strip().eq("")
+
+
+def restore_shared_files(df_queue: pd.DataFrame) -> pd.DataFrame:
+    """Put a run's shared files back in the queue while its samples still wait.
+
+    Shared (run-level) files have no id_alt: summaries, logs, Terra run files.
+    If any sample file of a run is still queued but that run's shared files were
+    already marked inspected, those samples would be reviewed without them. They
+    are set back to uninspected (newest copy of each source file only) and added
+    to the queue, with a note.
+    """
+    df_all = st.session_state.get("df_workflow_files", pd.DataFrame())
+    if df_all.empty or df_queue.empty:
+        return df_queue
+    scheme_types = set(st.session_state.get("inspect_reportable_file_types", []))
+    waiting_runs = set(df_queue.loc[~_blank(df_queue["id_alt"]), "run"].astype(str))
+    if not waiting_runs:
+        return df_queue
+
+    done = df_all[df_all["inspected"].astype(bool) & _blank(df_all["id_alt"])
+                  & df_all["run"].astype(str).isin(waiting_runs) & df_all["type"].isin(scheme_types)]
+    if done.empty:
+        return df_queue
+    queued = set(zip(df_queue["run"].astype(str), df_queue["origin"].astype(str)))
+    done = (done.sort_values("timestamp", kind="stable")
+                .drop_duplicates(["run", "origin"], keep="last"))
+    done = done[[(r, o) not in queued for r, o in zip(done["run"].astype(str), done["origin"].astype(str))]]
+    if done.empty:
+        return df_queue
+
+    back = done.copy()
+    back["inspected"] = False
+    back["inspected_by"] = None
+    back["inspected_at"] = None
+    try:
+        write_file_decisions(back, st.session_state.inspect_uri)
+    except Exception as e:
+        ui.push_message(f"Couldn't return shared files to the queue: {e}")
+        return df_queue
+    runs = sorted(back["run"].astype(str).unique())
+    ui.push_message(
+        f"Returned {len(back)} shared file(s) ({', '.join(sorted(back['type'].unique()))}) to the queue for "
+        f"run(s) {', '.join(runs)}: samples in those runs are still waiting and need them.",
+        type="warning",
+    )
+    return pd.concat([df_queue, back], ignore_index=True)
 
 
 def check_queue(notify_empty=True):
@@ -186,11 +237,16 @@ def check_queue(notify_empty=True):
 
     with st.spinner(f"Loading the {workflow} queue..."):
         try:
-            df_queue = io_ops.read_delta_as_pandas(uri, filters=[("workflow_alt", "=", workflow),
-                                                                 ("inspected", "=", False)])
+            # The whole workflow partition, reviewed files included: the queue is
+            # the uninspected part; the rest is used to return shared files that
+            # left the queue too early and to fill gaps from earlier reviews.
+            df_all = io_ops.read_delta_as_pandas(uri, filters=[("workflow_alt", "=", workflow)])
         except Exception as e:
             ui.push_message(f"Issue gathering data from {uri}:\n{e}")
             return
+        st.session_state.df_workflow_files = df_all
+        df_queue = df_all[~df_all["inspected"].astype(bool)].reset_index(drop=True)
+        df_queue = restore_shared_files(df_queue)
 
         # Rows the gather lambda couldn't type (or that predate a scheme change)
         # come back as "other". Re-derive those from the origin URI before the
@@ -223,6 +279,10 @@ def build_results(df_files):
             return
     df_inspect = st.session_state.get("df_inspect", pd.DataFrame())
     if isinstance(df_inspect, pd.DataFrame) and not df_inspect.empty:
+        derived = st.session_state.get("derived_files", {})
+        df_inspect["_derived"] = [
+            ", ".join(derived.get((r.id, r.id_alt, r.run), [])) for r in df_inspect.itertuples()
+        ]
         review.init(df_inspect)
 
 
@@ -509,6 +569,20 @@ def classify_file_decisions():
     df_undecided = df_files[df_files["current"].isin(undecided_files)].copy()
     df_decided = df_files[~df_files["current"].isin(undecided_files)].copy()
 
+    # Shared (run-level) files never leave the queue while any sample file of the
+    # same run will still be in it -- undecided samples, files left out with the
+    # queue picker, or samples whose results couldn't be built.
+    df_queue = st.session_state.get("df_queue", df_files)
+    leaving = set(df_decided["current"].astype(str))
+    staying = df_queue[~df_queue["current"].astype(str).isin(leaving)]
+    waiting_runs = set(staying.loc[~_blank(staying["id_alt"]), "run"].astype(str))
+    keep = (_blank(df_decided["id_alt"]) & df_decided["run"].astype(str).isin(waiting_runs)
+            & df_decided["reportable"].astype(bool))
+    st.session_state.shared_kept = df_decided[keep].copy()
+    if keep.any():
+        df_undecided = pd.concat([df_undecided, df_decided[keep]], ignore_index=True)
+        df_decided = df_decided[~keep].copy()
+
     st.session_state.df_decided   = df_decided
     st.session_state.df_undecided = df_undecided
 
@@ -581,6 +655,10 @@ def submit_dialog():
     c[1].metric("Reject", f"{rej:,}")
     c[2].metric("Back to queue", f"{back:,}")
     c[3].metric("Files leaving queue", f"{len(df_decided):,}")
+    kept = st.session_state.get("shared_kept", pd.DataFrame())
+    if not kept.empty:
+        st.info(f"{len(kept):,} shared file(s) ({', '.join(sorted(kept['type'].astype(str).unique()))}) stay in the "
+                f"queue: run(s) {', '.join(sorted(kept['run'].astype(str).unique()))} still have samples waiting.")
     with st.expander(f"Files leaving the queue ({len(df_decided):,})"):
         st.dataframe(df_decided, hide_index=True)
     with st.expander(f"Files heading back to the queue ({len(df_undecided):,})"):
