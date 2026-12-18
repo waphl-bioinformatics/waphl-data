@@ -6,7 +6,7 @@ and re-submit their Terra copy jobs one at a time.
 Steps
   1. Coverage: GBA rows with status `unmatched` (and `other_run`, i.e. the
      sample exists but only under another run) are grouped by GBA run. The
-     report comes from check_gba_coverage.py: pass --coverage <csv>, or leave
+     report comes from gba_coverage.py: pass --coverage <csv>, or leave
      it out to run the same check now against the same GBA file.
   2. Metadata: a run that already has files in tables/metadata is not
      re-submitted. Uninspected files mean it is waiting in the inspect queue
@@ -59,17 +59,17 @@ from pathlib import Path
 import pandas as pd
 
 HERE = Path(__file__).resolve().parent
-# check_gba_coverage.py is normally next to this script (helpers/); also look in
+# gba_coverage.py is normally next to this script (helpers/); also look in
 # ./helpers when the script was saved elsewhere and is run from the repo root.
 for p in (Path.cwd() / "src", HERE.parent / "src", Path.cwd() / "helpers", HERE):
     if p.is_dir() and str(p) not in sys.path:
         sys.path.insert(0, str(p))
 try:
-    import check_gba_coverage as cov  # noqa: E402
+    import gba_coverage as cov  # noqa: E402
 except ModuleNotFoundError as e:
-    if e.name != "check_gba_coverage":
+    if e.name != "gba_coverage":
         raise
-    raise SystemExit("check_gba_coverage.py not found. Put retrigger_terra.py in the repo's helpers/ folder "
+    raise SystemExit("gba_coverage.py not found. Put retrigger_terra.py in the repo's helpers/ folder "
                      "next to it, or run from the repo root.")
 
 FILES_PREFIX = "tables/metadata"
@@ -105,7 +105,7 @@ def coverage_report(a, base: str) -> pd.DataFrame:
         rep = pd.read_csv(out, dtype=str, keep_default_na=False)
     if "gba_run" not in rep.columns:
         raise SystemExit("The coverage report has no gba_run column: the GBA file needs a run column "
-                         "(check_gba_coverage.py --run-col).")
+                         "(gba_coverage.py --run-col, or run=<name> in the assembly/fastq paths).")
     return rep
 
 
@@ -279,7 +279,7 @@ def run_submissions(plan: pd.DataFrame, cache: pd.DataFrame, batch: Batch, bucke
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--bucket", required=True, help="results bucket (name or s3:// URI)")
-    ap.add_argument("--coverage", help="check_gba_coverage.py report; default: run the check now")
+    ap.add_argument("--coverage", help="gba_coverage.py report; default: run the check now")
     ap.add_argument("--gba", help="GBA CSV for the check (default <bucket>/tables/gba.csv)")
     ap.add_argument("--workflow-alt", default="phoenix", help="results compared in the check (default phoenix)")
     ap.add_argument("--statuses", nargs="+", default=["unmatched", "other_run"],
