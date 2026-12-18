@@ -807,7 +807,8 @@ Resources:
       Timeout: 900
       Environment:
         Variables:
-          # TEMPORARY: exports these workflow_alt values (comma-separated) to tables/gba.csv
+          # TEMPORARY: exports these workflow_alt values (comma-separated) from the results table to
+          # tables/gba.csv, in the legacy gba column format
           RES_BUCKET: !Ref DestBucket
           WORKFLOW_ALT_VALUE: phoenix,theiaprok
           OUTPUT_KEY: tables/gba.csv
