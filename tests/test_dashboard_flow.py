@@ -3,6 +3,7 @@
 Runs the real Streamlit page with streamlit.testing.AppTest. Skipped unless
 moto's server extra is installed (pip install "moto[server]").
 """
+import pandas as pd
 import pytest
 
 pytest.importorskip("moto.server")
@@ -45,6 +46,8 @@ def test_review_and_submit(env):
     res = DeltaTable("s3://res/tables/results").to_pandas()
     assert sorted(res["status"]) == ["accept"] * 3 + ["reject"] * 2      # 00106 went back to the queue
     assert str(res["inspected_at"].dtype).startswith("datetime64")
+    # run_timestamp: the summary file's timestamp in the metadata table (100 here).
+    assert (res["run_timestamp"] == pd.Timestamp(100, unit="s", tz="UTC")).all()
     assert len(at.session_state["review_base"]) == 1                       # queue reloaded automatically
 
 

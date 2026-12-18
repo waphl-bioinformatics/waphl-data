@@ -93,3 +93,19 @@ def test_helpers():
                                                                                      "s3://a/x_R2.fastq.gz")
     assert gba.select_fastqs(["s3://a/x_1.fq.gz"]) == ("s3://a/x_1.fq.gz", None)
     assert gba.select_fastqs([]) == (None, None)
+
+
+def test_timestamp_from_run_timestamp(tmp_path):
+    ts = lambda e: pd.Timestamp(e, unit="s", tz="UTC")  # noqa: E731
+    results = [
+        # Inspected later, but an older run: the newer run wins.
+        _res("2026JQ-00301-WA-A", "R1", at="2026-12-01", run_timestamp=ts(1700000000), read_depth=10.0),
+        _res("2026JQ-00301-WA-B", "R2", at="2026-11-01", run_timestamp=ts(1750000000), read_depth=20.0),
+        _res("2026JQ-00302", "R3"),                                     # no run time: null
+    ]
+    io_ops.write_delta(pd.DataFrame(results), str(tmp_path / "results"),
+                       key_cols=data_processing.RESULTS_TABLE_MERGE_KEYS,
+                       partition_by=data_processing.RESULTS_TABLE_PARTITIONS, table="results")
+    rows = gba.build_from_tables(str(tmp_path / "results"), ["phoenix"]).set_index("id")
+    assert (rows.loc["2026JQ-00301", "timestamp"], rows.loc["2026JQ-00301", "read_depth"]) == ("1750000000", "20")
+    assert rows.loc["2026JQ-00302", "timestamp"] == "null"

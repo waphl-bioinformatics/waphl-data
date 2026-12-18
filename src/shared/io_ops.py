@@ -206,6 +206,9 @@ def write_delta(
     except Exception:
         table_exists = False
 
+    if table and table_exists:
+        add_missing_columns(uri, table, storage_options)
+
     # Append if new table or no merge keys
     if not table_exists or not key_cols:
         write_deltalake(
@@ -246,6 +249,28 @@ def write_delta(
             sleep_s = retry_base_sleep * (2 ** (attempt - 1)) + random.uniform(0, 0.25)
             log_print(f"Delta commit conflict at {uri}, retrying in {sleep_s:.1f}s (attempt {attempt}/{max_retries})")
             time.sleep(sleep_s)
+
+def add_missing_columns(uri: str, table: str, storage_options=None) -> list:
+    """Add to an existing typed table any (nullable) schema columns it lacks,
+    in place, so a schema that gained a column keeps accepting writes. Returns
+    the names added."""
+    from deltalake import Field as DeltaField
+    dt = DeltaTable(uri, storage_options=storage_options)
+    have = {f.name for f in dt.schema().fields}
+    missing = [f for f in schemas.SCHEMA_BY_TABLE[table] if f.name not in have]
+    if not missing:
+        return []
+    try:
+        dt.alter.add_columns([DeltaField.from_arrow(f) for f in missing])
+    except Exception as e:
+        # A concurrent writer may have just added them.
+        have = {f.name for f in DeltaTable(uri, storage_options=storage_options).schema().fields}
+        if any(f.name not in have for f in missing):
+            raise RuntimeError(f"Could not add column(s) {[f.name for f in missing]} to {uri}: {e}") from e
+    names = [f.name for f in missing]
+    log_print(f"Added column(s) {names} to {uri}")
+    return names
+
 
 _FILTER_OPS = {
     "=":      lambda s, v: s == v,

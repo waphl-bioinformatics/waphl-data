@@ -17,8 +17,9 @@ Rows:
   - id: id_alt (else id) with '-WA...' removed, then WA####### or ####JQ-#####
     extracted when present (old builder rule).
   - workflow: the row's workflow_alt.
-  - One row per id: the most recently inspected. Rows whose qc is FAIL are
-    then left out (old builder rule).
+  - timestamp: the row's run_timestamp, as epoch seconds (null if unknown).
+  - One row per id: the newest run (run_timestamp, then inspected_at). Rows
+    whose qc is FAIL are then left out (old builder rule).
   - fastq_1/fastq_2: from raw_reads, an _R1/_R2 .fastq.gz pair when there is
     one, otherwise the first two files in name order (or one). assembly:
     <id>.scaffolds.fa.gz or <id>_contigs.fasta when present, else the first.
@@ -55,7 +56,7 @@ LEGACY_COLUMNS = ["id", "workflow", "timestamp", "qc", "qc_reason", "read_depth"
 # Legacy column -> results-table column (None: no equivalent, written as 'null').
 RESULTS_COLUMNS = {
     "workflow":      "workflow_alt",
-    "timestamp":     None,
+    "timestamp":     "run_timestamp",     # written as epoch seconds
     "qc":            "qc_status",
     "qc_reason":     "qc_reason",
     "read_depth":    "read_depth",
@@ -180,11 +181,13 @@ def build_gba(results: pd.DataFrame, return_trace: bool = False):
         rec = {"id": legacy_value(legacy_id(id_alt or id_))}
         for col, src in RESULTS_COLUMNS.items():
             rec[col] = legacy_value(r.get(src)) if src else "null"
+        run_ts = pd.to_datetime(r.get("run_timestamp"), utc=True, errors="coerce")
+        rec["timestamp"] = str(int(run_ts.timestamp())) if pd.notna(run_ts) else "null"
         f1, f2 = select_fastqs(_paths(r.get("raw_reads")))
         rec.update(fastq_1=legacy_value(f1), fastq_2=legacy_value(f2),
                    assembly=legacy_value(select_assembly(_paths(r.get("assembly")), id_)))
         rej = r.get("reject")
-        rec.update(_at=pd.to_datetime(r.get("inspected_at"), utc=True, errors="coerce"),
+        rec.update(_at=pd.to_datetime(r.get("inspected_at"), utc=True, errors="coerce"), _run_ts=run_ts,
                    _reject=bool(rej) if rej is not None and not pd.isna(rej) else False,
                    _id_alt=id_alt, _run=_text(r.get("run")), _wf=_text(r.get("workflow_alt")))
         rows.append(rec)
@@ -192,7 +195,8 @@ def build_gba(results: pd.DataFrame, return_trace: bool = False):
     df["outcome"] = ""
     df.loc[df["_reject"], "outcome"] = "rejected"
     live = df[df["outcome"] == ""]
-    keep = live.sort_values("_at", na_position="first", kind="stable").drop_duplicates("id", keep="last").index
+    keep = (live.sort_values(["_run_ts", "_at"], na_position="first", kind="stable")
+                .drop_duplicates("id", keep="last").index)
     df.loc[live.index.difference(keep), "outcome"] = "older_duplicate"
     df.loc[keep[df.loc[keep, "qc"].eq("FAIL").to_numpy()], "outcome"] = "qc_fail"
     df.loc[df["outcome"] == "", "outcome"] = "gba"

@@ -610,6 +610,13 @@ def write_submission(df_edited, df_decided, user, source_bucket):
     df_results["inspected_by"] = user
     df_results["inspected_at"] = now
     df_results['status'] = df_results['accept'].map({True: 'accept', False: 'reject'})
+    # When the run was made: the summary file's timestamp in the metadata table.
+    ts_map = data_processing.summary_timestamps(st.session_state.get("df_workflow_files"))
+    df_results["run_timestamp"] = [
+        data_processing.run_timestamp(s, a, ts_map)[0]
+        for s, a in zip(df_results.get("summary", pd.Series([None] * len(df_results), index=df_results.index)),
+                        df_results.get("assembly", pd.Series([None] * len(df_results), index=df_results.index)))
+    ]
     # One row per result: `reference` separates VAPER's per-reference
     # rows and is "" for every other workflow (part of the merge key).
     if "reference" not in df_results.columns:

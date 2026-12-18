@@ -119,6 +119,10 @@ RESULTS_FIELDS: List[Field] = [
     Field("status", STRING, nullable=False),
     Field("inspected_by", STRING, nullable=False),
     Field("inspected_at", TIMESTAMP, nullable=False),
+    # When the run was made: the timestamp of the result's summary file in the
+    # metadata table (AWS: the trigger file's S3 time, i.e. when the run
+    # finished; Terra: the submission time). Added in place to existing tables.
+    Field("run_timestamp", TIMESTAMP),
     *RESULTS_FILE_FIELDS,
     *RESULTS_SUMMARY_FIELDS,
 ]

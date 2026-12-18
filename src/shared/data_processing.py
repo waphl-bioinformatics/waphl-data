@@ -172,3 +172,50 @@ def read_table(path: str) -> pd.DataFrame:
     except Exception as e:
         print(f"⚠️ Failed to read table {path}: {e}")
         return pd.DataFrame()
+
+
+# ---------------------------------------------------------------------------
+# Run time of a result
+# ---------------------------------------------------------------------------
+_TS_IN_PATH = re.compile(r"/timestamp=(\d+)/")
+
+
+def summary_timestamps(df_files: pd.DataFrame) -> Dict[str, int]:
+    """current path -> timestamp (epoch seconds) for the summary files in a
+    metadata-table frame."""
+    if df_files is None or df_files.empty or not {"current", "timestamp"} <= set(df_files.columns):
+        return {}
+    d = df_files
+    if "type" in d.columns:
+        d = d[d["type"].astype(str) == "summary"]
+    d = d.dropna(subset=["current", "timestamp"])
+    return {str(c).strip(): int(t) for c, t in zip(d["current"], d["timestamp"])}
+
+
+def _first(v) -> str:
+    if isinstance(v, (list, tuple)) or (hasattr(v, "__len__") and not isinstance(v, str) and hasattr(v, "tolist")):
+        v = list(v)
+        return str(v[0]).strip() if v else ""
+    return "" if v is None or (isinstance(v, float) and pd.isna(v)) else str(v).strip()
+
+
+def run_timestamp(summary, assembly=None, ts_by_current: Optional[Dict[str, int]] = None):
+    """(run time as a UTC Timestamp or None, where it came from).
+
+    1. the summary file's timestamp in the metadata table ("metadata");
+    2. the timestamp=<epoch> folder in the summary path, which the transfers
+       write ("summary_path");
+    3. the same in the first assembly path ("assembly_path")."""
+    s = _first(summary)
+    ts, src = None, ""
+    if s and ts_by_current and s in ts_by_current:
+        ts, src = ts_by_current[s], "metadata"
+    else:
+        for path, name in ((s, "summary_path"), (_first(assembly), "assembly_path")):
+            m = _TS_IN_PATH.search(path or "")
+            if m:
+                ts, src = int(m.group(1)), name
+                break
+    if ts is None:
+        return None, ""
+    return pd.Timestamp(int(ts), unit="s", tz="UTC"), src
