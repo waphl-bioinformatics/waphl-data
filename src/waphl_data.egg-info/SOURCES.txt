@@ -6,7 +6,9 @@ src/dashboard/utils.py
 src/dashboard/editor/__init__.py
 src/dashboard/editor/ui.py
 src/dashboard/inspect/__init__.py
+src/dashboard/inspect/excel_io.py
 src/dashboard/inspect/result_table.py
+src/dashboard/inspect/review.py
 src/dashboard/inspect/ui.py
 src/dashboard/inspect/utils.py
 src/dashboard/inspect/workflow_specific_functions.py
@@ -49,6 +51,8 @@ src/waphl_data.egg-info/dependency_links.txt
 src/waphl_data.egg-info/requires.txt
 src/waphl_data.egg-info/top_level.txt
 tests/test_copy_lambda.py
+tests/test_dashboard_flow.py
+tests/test_dashboard_helpers.py
 tests/test_notify_and_export.py
 tests/test_schemas.py
 tests/test_terra_cp.py

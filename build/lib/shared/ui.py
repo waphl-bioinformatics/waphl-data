@@ -66,7 +66,13 @@ def submodule_overview(text):
     """)
 
 def push_message(msg: str, type: str = "error"):
-    # Already closed by the user this session -> don't nag or trigger a rerun.
+    """Queue a message for the user without interrupting the page.
+
+    Warnings collect into a "Notes" panel (render_warnings); errors also pop a
+    toast immediately and open the notifications dialog at the end of the run
+    (show_error_dialog). This used to call st.rerun(), which restarted the
+    page -- and any table being built -- once per new message.
+    """
     if msg in st.session_state.get("dismissed_messages", set()):
         return
     key = "warning_messages" if type == "warning" else "error_messages"
@@ -74,4 +80,42 @@ def push_message(msg: str, type: str = "error"):
     if msg in queue:
         return
     queue.append(msg)
-    st.rerun()
+    if type != "warning":
+        try:
+            st.toast(msg if len(msg) < 200 else msg[:197] + "...", icon="❌")
+        except Exception:
+            pass
+
+
+def clear_warnings():
+    st.session_state["warning_messages"] = []
+
+
+@st.dialog("Notifications", dismissible=False)
+def _error_dialog():
+    for msg in st.session_state.get("error_messages", []):
+        st.error(msg)
+    if st.button("Close", type="primary", width="stretch"):
+        st.session_state.setdefault("dismissed_messages", set()).update(st.session_state.get("error_messages", []))
+        st.session_state["error_messages"] = []
+        st.rerun()
+
+
+def show_error_dialog():
+    """Open the blocking dialog if any errors are queued."""
+    if st.session_state.get("error_messages"):
+        _error_dialog()
+
+
+def render_warnings(title: str = "Notes", expanded: bool = False):
+    """Show queued warnings in one collapsible panel (non-blocking)."""
+    st.session_state["_warnings_rendered"] = True
+    msgs = st.session_state.get("warning_messages", [])
+    if not msgs:
+        return
+    with st.expander(f"⚠️ {title} ({len(msgs)})", expanded=expanded):
+        for m in msgs:
+            st.warning(m)
+        if st.button("Clear notes", key=f"clear_notes_{title}"):
+            clear_warnings()
+            st.rerun()

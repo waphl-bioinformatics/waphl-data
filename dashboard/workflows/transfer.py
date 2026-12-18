@@ -19,7 +19,7 @@ if submodule == "AWS Production Bucket":
         "with the <b>prod2res.cp</b> lambda function. Requires a <b>manifest.csv</b> to be located in the run directory "
         "with columns <b>sample</b>, <b>fastq_1</b>, and <b>fastq_2</b> listing all samples in the run."
     )
-    with st.sidebar:
+    with st.sidebar, st.expander("AWS transfer settings", expanded=not utils.env("P2R_QUEUE_URL", "")):
         p2r_queue_url = st.text_input("Prod2Res Queue URL", value=utils.env("P2R_QUEUE_URL", ""))
 
         if p2r_queue_url:
@@ -37,7 +37,10 @@ elif submodule == "Terra.bio":
         "send events to the <b>prod2res_terra.cp</b> batch function using Terra.bio run parameters."
     )
     p2rt_status = False
-    with st.sidebar:
+    with st.sidebar, st.expander("Terra transfer settings",
+                                 expanded=not all(utils.env(v, "") for v in ("P2RT_JOB_QUEUE", "P2RT_JOB_DEFINITION",
+                                                                             "GOOGLE_CLOUD_CREDENTIALS", "TERRA_PROJECT",
+                                                                             "TERRA_WORKSPACES"))):
 
         p2rt_job_queue      = st.text_input("Prod2Res Terra Job Queue", value=utils.env("P2RT_JOB_QUEUE", ""))
         p2rt_job_definition = st.text_input("Prod2Res Terra Job Definition", value=utils.env("P2RT_JOB_DEFINITION", ""))

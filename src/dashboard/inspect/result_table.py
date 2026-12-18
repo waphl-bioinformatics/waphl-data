@@ -14,6 +14,7 @@ from collections import defaultdict
 
 from shared import data_processing, ui
 from dashboard.inspect import workflow_specific_functions as wsf
+from dashboard.inspect import utils as inspect_utils
 
 # ---------- GLOBALS ----------
 BASE_COLS = ["accept", "reject", "id_alt", "run", "workflow_alt"]
@@ -30,7 +31,8 @@ def apply_qc_row(row: pd.Series, criteria: List[Dict[str, Any]]) -> bool:
         col = rule.get("column", '').lower().strip()
 
         if not col or col not in row:
-            ui.push_message(f"apply_qc_row: Row {row.name}: {col!r} not in data", type="warning")
+            ui.push_message(f"QC rule column {col!r} is not in the results, so those rows fail QC. "
+                            "Check the scheme's qc_criteria and summary_columns.", type="warning")
             return False
 
         val = row[col]
@@ -206,7 +208,7 @@ def add_summary_columns():
     # ---- load summary tables ----
     summary_dfs = []
     for uri in df["summary"].dropna().unique():
-        tmp = data_processing.read_table(uri)
+        tmp = inspect_utils.read_summary(uri)
         tmp.columns = [str(c).lower() for c in tmp.columns]
         tmp = tmp.rename(columns=col_map)
         tmp["summary"] = uri

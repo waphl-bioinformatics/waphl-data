@@ -61,6 +61,13 @@ def type_from_origin(df, matcher=None, overwrite=False, reads_by_extension=False
     return df
 
 
+@st.cache_data(ttl=900, show_spinner=False, max_entries=200)
+def read_summary(uri: str) -> pd.DataFrame:
+    """Summary files don't change once transferred; read each one from S3 once."""
+    from shared import data_processing
+    return data_processing.read_table(uri)
+
+
 @st.cache_data(ttl=600, show_spinner="Loading workflows...")
 def get_workflows(source_uri: str) -> list[str]:
     return io_ops.delta_partition_values(source_uri, "workflow_alt")

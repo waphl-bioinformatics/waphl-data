@@ -59,10 +59,11 @@ def main():
         },
     }
 
-    st.subheader("Event Preview")
-    st.json(event)
+    st.markdown(f"Ready to transfer **{workflow} / {run}** from `{prod_bucket}` to `{res_bucket}`.")
+    with st.expander("Event details"):
+        st.json(event)
 
-    if not st.button("Transfer Data"):
+    if not st.button("Transfer Data", type="primary"):
         return
 
     os.environ.update({
@@ -71,10 +72,25 @@ def main():
         "QUEUE_URL":     queue_url,
     })
 
-    with st.spinner("Running `prod2res.gather` lambda function handler..."):
+    with st.spinner(f"Gathering files for {run}..."):
         try:
-            core.run_handler(event)
-        except Exception as e:
-            st.error("Data transfer failed!")
-            st.error(e)
+            out = core.run_handler(event)
+        except (Exception, SystemExit) as e:
+            st.error(f"Data transfer failed: {e}")
             st.stop()
+
+    s = out["summary"]
+    if s.get("files_recorded") is not None:
+        copies = s.get("copies_queued")
+        st.success(
+            f"{run}: {s['files_recorded']:,} files recorded; "
+            + ("all of them were already in the results bucket." if s.get("already_present")
+               else f"{copies:,} queued for copying (this runs in the background)." if copies is not None
+               else "copy status unknown, see the log.")
+        )
+    else:
+        st.warning("The transfer finished, but its log didn't report what was recorded. Check the log below.")
+    with st.expander("Full log"):
+        st.code(out["stdout"] or "(empty)")
+        if out["stderr"]:
+            st.warning(out["stderr"])

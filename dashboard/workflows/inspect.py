@@ -1,33 +1,28 @@
 import streamlit as st
-import boto3
-import pandas as pd
 from dashboard.inspect import ui
 import shared.ui
-
-# === Config ===
-SOURCE_BUCKET  = st.session_state.res_bucket
-S3             = boto3.session.Session().client("s3")
 
 # === Page ===
 st.title("Inspect Results")
 
-shared.ui.module_overview("This module allows you to inspect production results for release to internal partners.")
+shared.ui.module_overview(
+    "Review production results for release to internal partners: load a workflow's queue, "
+    "accept or reject each result (on screen or in Excel), then submit."
+)
 
 # === Getting Started ====
 ui.getting_started()
 
 # === Sidebar ===
 with st.sidebar:
-    if st.button("End Session", use_container_width=True):
-        st.info("Ending session")
-        ui.reset_state()
+    if st.button("End Session", width="stretch"):
+        ui.reset_state(preserve_keys=["user", "prod_bucket", "res_bucket"])
 
-# === Queue File Selection (Optional) ====
-ui.queue_files()
+# === Queue File Selection (optional, advanced) ====
+ui.queue_selector()
 
-# === Result Inspection ====
-ui.queue_results()
+# === Result Review ====
+ui.review_section()
 
-# === Submission ===
-ui.check_submission()
-ui.execute_submission()
+# === Submission (confirmation dialog) ===
+ui.submission()

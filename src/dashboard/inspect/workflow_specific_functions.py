@@ -52,7 +52,8 @@ def vaper_no_reference_ids(summary_uris) -> set:
     """
     frames = []
     for uri in pd.Series(list(summary_uris)).dropna().unique():
-        tmp = data_processing.read_table(uri)
+        from dashboard.inspect.utils import read_summary
+        tmp = read_summary(uri)
         if tmp.empty:
             continue
         tmp.columns = [str(c).lower() for c in tmp.columns]

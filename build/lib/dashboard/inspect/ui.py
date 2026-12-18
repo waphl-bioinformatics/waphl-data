@@ -10,7 +10,7 @@ import time
 from collections import defaultdict
 
 from shared import io_ops, ui
-from dashboard.inspect import result_table, utils
+from dashboard.inspect import result_table, utils, review, excel_io
 
 from shared.io_ops import FILES_PREFIX, RESULTS_PREFIX
 from shared import data_processing, schemas
@@ -73,7 +73,6 @@ def resolve_duplicate_results(df):
 
 def reset_state(preserve_keys=None):
     """Reset session state while optionally preserving specific keys."""
-    time.sleep(3)
     preserve_keys = set(preserve_keys or [])
     preserved = {k: st.session_state.get(k) for k in preserve_keys}
     
@@ -157,152 +156,74 @@ def auto_inspect_unlisted_types():
     if not df_unlisted.empty:
         _submit_auto_inspected(df_unlisted)
 
-def check_queue():
+QUEUE_STATE_KEYS = (
+    "df_queue", "df_to_process", "df_processed", "df_inspect", "df_edited", "df_grouped", "df_results",
+    "df_decided", "df_undecided", "queue_selected_mask", "submit_requested", "review_base", "review_current",
+    "review_ver", "review_sig", "review_view", "excel_preview", "queue_pick",
+)
+
+
+def check_queue(notify_empty=True):
+    """Load the workflow's uninspected files and build the results to review.
+
+    The results are built once here (and again only if the queue selection is
+    changed), not on every click.
     """
-    Read and display queue files from S3, allowing row selection for processing.
-    
-    Returns:
-        tuple: (processed_dataframe, original_queue_dataframe) or (None, queue_df)
-    """
-    # Set workflow
     source_bucket = st.session_state.get('res_bucket')
     if not source_bucket:
         return
-    
-    workflow = st.session_state.inspect_workflow
+    workflow = st.session_state.get("inspect_workflow")
     if not workflow:
         ui.push_message("You must select a workflow before checking results.", type="warning")
         return
-    
+
     uri = f"s3://{source_bucket}/{FILES_PREFIX}"
     st.session_state.inspect_uri = uri
-    filt = [
-        ("workflow_alt", "=", workflow),
-        ("inspected", "=", False),
-    ]
-
-    # Reset downstream dataframes
-    st.session_state.df_queue      = pd.DataFrame()
-    st.session_state.df_to_process = pd.DataFrame()
-    st.session_state.df_inspect    = pd.DataFrame()
-    st.session_state.df_edited     = pd.DataFrame()
-
-    # Reset all other state derived from a previous queue pull / workflow,
-    # so nothing from a prior workflow's session leaks into this one.
-    for key in (
-        "queue_selected_mask",
-        "df_inspect_working",
-        "df_decided",
-        "df_undecided",
-        "decided_files",
-        "undecided_files",
-        "submit_status",
-        "submit_status_confirm",
-        "inspect_scheme",
-        "inspect_warnings",
-    ):
+    for key in QUEUE_STATE_KEYS:
         st.session_state.pop(key, None)
+    ui.clear_warnings()
+    utils.select_scheme()  # re-derives scheme info (pops nothing it needs)
 
-# Pull files
-    try:
-        st.session_state.df_queue = io_ops.read_delta_as_pandas(uri, filters = filt)
-    except Exception as e:
-        ui.push_message(f"Issue gathering data from {uri}:\n{e}")
-        return
+    with st.spinner(f"Loading the {workflow} queue..."):
+        try:
+            df_queue = io_ops.read_delta_as_pandas(uri, filters=[("workflow_alt", "=", workflow),
+                                                                 ("inspected", "=", False)])
+        except Exception as e:
+            ui.push_message(f"Issue gathering data from {uri}:\n{e}")
+            return
 
-    # Rows the gather lambda couldn't type (or that predate a scheme change)
-    # come back as "other". Re-derive those from the origin URI before the
-    # unlisted-type sweep, or anything reportable gets auto-submitted.
-    st.session_state.df_queue = utils.type_from_origin(st.session_state.df_queue)
+        # Rows the gather lambda couldn't type (or that predate a scheme change)
+        # come back as "other". Re-derive those from the origin URI before the
+        # unlisted-type sweep, or anything reportable gets auto-submitted.
+        st.session_state.df_queue = utils.type_from_origin(df_queue)
 
-    # Files whose type isn't in the workflow scheme can't be inspected, so mark
-    # them inspected, push them back to the files table now, and keep them out
-    # of the queue the user sees.
-    auto_inspect_unlisted_types()
+        # Files whose type isn't in the workflow scheme can't be inspected, so mark
+        # them inspected, push them back to the files table now, and keep them out
+        # of the queue the user sees.
+        auto_inspect_unlisted_types()
 
-    # Return early if queue is empty
     if st.session_state.df_queue.empty:
-        ui.push_message(f"The {workflow} queue if empty!", type="warning")
+        st.session_state.queue_empty = workflow if notify_empty else None
         return
+    st.session_state.queue_empty = None
+    build_results(st.session_state.df_queue)
 
-def render_queue_table():
-    """
-    Render interactive queue selection interface.
-    
-    Returns:
-        DataFrame: Subset of df_queue with selected rows
-    """
-    df_queue = st.session_state.get("df_queue", pd.DataFrame())
-    if df_queue.empty:
-        return
-    with st.expander("Files in Queue (select rows to process)", expanded=False):
-        df_view = df_queue.copy()
-        df_view.reset_index(inplace=True)
-        df_view.rename(columns={"index": "__rowid"}, inplace=True)
 
-        # Initialize selection state
-        num_rows = len(df_view)
-        if "queue_selected_mask" not in st.session_state:
-            st.session_state.queue_selected_mask = [True] * num_rows
-
-        # Selection control buttons       
-        c1, c2, _ = st.columns([1, 1, 6])
-        with c1:
-            if st.button("Select all", key="queue_select_all"):
-                st.session_state.queue_selected_mask = [True] * num_rows
-        with c2:
-            if st.button("Clear selection", key="queue_clear_selection"):
-                st.session_state.queue_selected_mask = [False] * num_rows
-
-        # Add selection column and render editor
-        df_view.insert(0, "selected", st.session_state.queue_selected_mask)
-        edited = st.data_editor(
-            df_view,
-            use_container_width=True,
-            num_rows="fixed",
-            column_config={
-                "selected": st.column_config.CheckboxColumn(
-                    "selected",
-                    help="Choose rows to send into gather.main()",
-                    default=False
-                ),
-                "__rowid": st.column_config.NumberColumn(
-                    "__rowid",
-                    help="Internal row id",
-                    disabled=True
-                ),
-            },
-            disabled=[c for c in df_view.columns if c not in ("selected",)],
-            key="queue_editor",
-        )
-
-        # Update session state and determine selected rows
-        st.session_state.queue_selected_mask = edited["selected"].tolist()
-        selected_ids = edited.loc[edited["selected"], "__rowid"].tolist()
-        
-        if selected_ids:
-            df_to_process = df_queue.iloc[selected_ids]
-            st.caption(f"Processing {len(df_to_process)} selected row(s).")
-        else:
-            df_to_process = pd.DataFrame()
-            st.caption("No rows selected")
-        
-        st.session_state.df_to_process = df_to_process
-
-        if df_to_process.empty:
-            ui.push_message("No files selected from queue", type="warning")
-            st.stop()
-
+def build_results(df_files):
+    """Classify the selected queue files and build the review table."""
+    st.session_state.df_to_process = df_files
+    with st.spinner("Building results..."):
         utils.classify_files()
-
-        # Process selected rows
-        if st.session_state.get('df_inspect', pd.DataFrame()).empty:
-            try:
-                result_table.main()
-            except Exception as e:
-                ui.push_message("Error: Problem loading the queue.")
-                st.exception(e)
-                st.stop()
+        try:
+            st.session_state.pop("df_inspect", None)
+            result_table.main()
+        except Exception as e:
+            ui.push_message(f"Problem building the results table: {e}")
+            st.exception(e)
+            return
+    df_inspect = st.session_state.get("df_inspect", pd.DataFrame())
+    if isinstance(df_inspect, pd.DataFrame) and not df_inspect.empty:
+        review.init(df_inspect)
 
 
 # ============================================================================
@@ -313,175 +234,225 @@ def getting_started():
     source_bucket = st.session_state.get('res_bucket')
     if not source_bucket:
         return
-    
+
     with st.container(border=True):
-        st.subheader("Getting Started")
-        st.markdown("##### Select a workflow")
         source_uri = f"s3://{source_bucket}/{FILES_PREFIX}"
-
         workflows = utils.get_workflows(source_uri)
-        workflow = st.selectbox(
-            f"Use the drop-down menu to select a workflow (source: {source_uri})",
-            [""] + workflows,
-        )
-        if workflow:
-            st.session_state.inspect_workflow = workflow
-            utils.select_scheme()
-            st.markdown("##### Check the results queue")
-
-            c1, c2, c3 = st.columns([1, 2, 1])
-
-            with c1:
-                if st.button("Check Queue"):
+        c1, c2 = st.columns([2, 3], vertical_alignment="bottom")
+        with c1:
+            workflow = st.selectbox("Workflow", [""] + workflows, key="inspect_workflow_select",
+                                    help=f"Workflows found in {source_uri}")
+        if not workflow:
+            st.caption("Choose a workflow, then **Check Queue** to load the results waiting for review.")
+            return
+        if workflow != st.session_state.get("inspect_workflow"):
+            # Switching workflow drops the previous workflow's queue.
+            for key in QUEUE_STATE_KEYS:
+                st.session_state.pop(key, None)
+            st.session_state.queue_empty = None
+        st.session_state.inspect_workflow = workflow
+        utils.select_scheme()
+        with c2:
+            b1, b2, b3 = st.columns([1.2, 2, 1.2], vertical_alignment="bottom")
+            with b1:
+                if st.button("Check Queue", type="primary", width="stretch"):
                     check_queue()
-
-            with c2:
-                st.text_input(
-                    "Run to import",
-                    key="import_run_input",
-                    label_visibility="collapsed",
-                    placeholder="Run to import",
-                )
-
-            with c3:
-                if st.button("Import Run"):
+            with b2:
+                st.text_input("Run to import", key="import_run_input", placeholder="Run to re-open for review",
+                              help="Puts every file of an already reviewed run back in the queue.")
+            with b3:
+                if st.button("Import Run", width="stretch"):
                     import_run()
 
-def queue_files():
-    df_queue = st.session_state.get('df_queue', pd.DataFrame())
+    if st.session_state.get("queue_empty") == workflow:
+        st.success(f"Nothing waiting: the {workflow} queue is empty.")
+    flash = st.session_state.pop("flash", None)
+    if flash:
+        st.success(flash)
+
+
+@st.fragment
+def queue_selector():
+    """Optional: choose which queued files go into the results (rarely needed)."""
+    df_queue = st.session_state.get("df_queue", pd.DataFrame())
     if df_queue.empty:
         return
-    
-    # === Inspection Overview ===
-    with st.container(border=True):
-        st.subheader("Select Queue Files (Optional)")
-        st.write("Use the table below to include / exclude files from the queue. **Note:** This is often not recommended or necessary!")
-        render_queue_table()
-
-def results_metadata():
-    with st.expander("Metadata"):
-        # Data source
-        st.write(f"**Data Source:** {st.session_state.get('inspect_uri', '')}")
-        # Run summary
-        with st.expander("Run Summary"):
-            summary = pd.DataFrame()
-            df_to_process = st.session_state.get("df_to_process", pd.DataFrame())
-            
-            if not df_to_process.empty:
-                df_valid = df_to_process[
-                    df_to_process['id_alt'].astype(str).str.strip().ne("") &
-                    df_to_process['id_alt'].notna()
-                ]
-
-                # Count unique samples per run
-                summary = (
-                    df_valid
-                    .groupby('run')['id_alt']
-                    .nunique()
-                    .reset_index(name='n_samples')
-                    .sort_values('run')
-                )
-            st.dataframe(summary)
-        # Workflow schema
-        with st.expander("Workflow Scheme"):
-            st.json(st.session_state.get('inspect_scheme', {}))
-
-def render_results():
-    df_inspect = st.session_state.get('df_inspect', pd.DataFrame())
-    if df_inspect.empty:
-        ui.push_message("No files")
+    if not st.toggle("Choose which queued files to include (advanced)", key="queue_pick",
+                     help="Normally every queued file is included. Use this only to leave files out of this review."):
         return
-    for c in ("accept", "reject"):
-        if c not in df_inspect.columns:
-            df_inspect[c] = False
-
-    # Reorder columns with accept/reject first, and normalize the index so it
-    # lines up positionally with the data_editor's edited_rows keys.
-    first = ["accept", "reject"]
-    df_inspect = df_inspect[first + [c for c in df_inspect.columns if c not in first]]
-    df_inspect = df_inspect.reset_index(drop=True)
-
-    # Persist a working copy across reruns so select-all/clear-all and the
-    # mutual-exclusion fixups stick instead of getting wiped each rerun.
-    # check_queue() clears "df_inspect_working" whenever a fresh queue is
-    # pulled, so this only (re)initializes on a genuinely new result set.
-    if "df_inspect_working" not in st.session_state:
-        st.session_state.df_inspect_working = df_inspect.copy()
-
-    df_working = st.session_state.df_inspect_working
-
-    # --- Select all / clear all controls ---
-    c1, c2, c3, c4, _ = st.columns([1.3, 1.1, 1.3, 1.1, 4.2])
-    with c1:
-        if st.button("Select all accept", key="results_select_all_accept"):
-            df_working["accept"] = True
-            df_working["reject"] = False
-    with c2:
-        if st.button("Clear accept", key="results_clear_accept"):
-            df_working["accept"] = False
-    with c3:
-        if st.button("Select all reject", key="results_select_all_reject"):
-            df_working["reject"] = True
-            df_working["accept"] = False
-    with c4:
-        if st.button("Clear reject", key="results_clear_reject"):
-            df_working["reject"] = False
-
-    df_edited = st.data_editor(
-        df_working,
-        column_config={
-            col: st.column_config.Column(disabled=True)
-            for col in df_working.columns
-            if col not in ["accept", "reject"]
-        },
-        num_rows="dynamic",
-        use_container_width=True,
-        key="editor",
-    )
-
-    # --- Enforce accept/reject mutual exclusivity (neither selected is OK) ---
-    # st.session_state["editor"] holds the raw widget diff for this run:
-    # {"edited_rows": {row_idx: {col: new_value, ...}, ...}, ...}
-    editor_state = st.session_state.get("editor", {})
-    edited_rows = editor_state.get("edited_rows", {})
-
-    needs_rerun = False
-    for row_idx, changes in edited_rows.items():
-        i = int(row_idx)
-        if i >= len(df_edited):
-            continue
-        if changes.get("accept") is True and bool(df_edited.iloc[i]["reject"]):
-            df_edited.iat[i, df_edited.columns.get_loc("reject")] = False
-            needs_rerun = True
-        if changes.get("reject") is True and bool(df_edited.iloc[i]["accept"]):
-            df_edited.iat[i, df_edited.columns.get_loc("accept")] = False
-            needs_rerun = True
-
-    st.session_state.df_inspect_working = df_edited
-
-    if needs_rerun:
-        st.rerun()
-
-    col1, col2 = st.columns(2)
-    with col1:
-        if st.button("Submit"):
-            st.session_state.submit_status = True
-            st.session_state.df_edited = df_edited
-    with col2:
-        if st.button("Cancel"):
-            st.session_state.submit_status = False
-
-def queue_results():
-    df_queue = st.session_state.get('df_queue', pd.DataFrame())
-    if df_queue.empty:
-        return
-    
-    # === Queue results
     with st.container(border=True):
-        st.subheader("Inspect Results")
-        st.write("Inspect each row below and decide if the result should be marked as `accept` or `reject`. Send a result back to the queue by unchecking both `accept` and `reject`. Press the **Submit** button when you are satisfied with your selection.")
-        results_metadata()
-        render_results()
+        view = df_queue.reset_index(drop=True)
+        if "queue_selected_mask" not in st.session_state or len(st.session_state.queue_selected_mask) != len(view):
+            st.session_state.queue_selected_mask = [True] * len(view)
+        c1, c2, c3, _ = st.columns([1, 1, 2, 4])
+        if c1.button("Select all", key="queue_select_all"):
+            st.session_state.queue_selected_mask = [True] * len(view)
+        if c2.button("Clear", key="queue_clear_selection"):
+            st.session_state.queue_selected_mask = [False] * len(view)
+        view.insert(0, "selected", st.session_state.queue_selected_mask)
+        shown = ["selected"] + [c for c in ("id_alt", "run", "type", "file", "reportable", "timestamp") if c in view.columns]
+        edited = st.data_editor(view, column_order=shown, hide_index=True, num_rows="fixed", width="stretch",
+                                disabled=[c for c in view.columns if c != "selected"],
+                                key=f"queue_editor_{len(view)}")
+        selected = edited["selected"].tolist()
+        st.caption(f"{sum(selected):,} of {len(view):,} files selected.")
+        if c3.button("Rebuild results with selection", type="primary", key="queue_apply"):
+            st.session_state.queue_selected_mask = selected
+            chosen = df_queue.reset_index(drop=True)[pd.Series(selected).to_numpy()]
+            if chosen.empty:
+                st.warning("Select at least one file.")
+                return
+            build_results(chosen)
+            st.rerun()
+
+
+def _overview(b, d):
+    decided = int((d["accept"] | d["reject"]).sum())
+    cols = st.columns(5)
+    cols[0].metric("Results", f"{len(b):,}")
+    cols[1].metric("Runs", f"{b['run'].nunique():,}")
+    if b["_qc"].ne("").any():
+        cols[2].metric("Passed QC", f"{int(b['_qc'].eq('pass').sum()):,}")
+        cols[3].metric("Failed QC", f"{int(b['_qc'].eq('fail').sum()):,}")
+    cols[4].metric("Decided", f"{decided:,} / {len(b):,}")
+
+
+@st.fragment
+def review_section():
+    """Review table. Interactions here rerun only this section."""
+    if not review.active():
+        return
+    b = review.base()
+    workflow = st.session_state.get("inspect_workflow", "")
+
+    with st.container(border=True):
+        st.subheader("Review results")
+        ui.render_warnings("Data notes")
+        _overview(b, review.current_decisions())
+
+        # --- filters ---
+        f1, f2, f3, f4 = st.columns([3, 2, 3, 1.4], vertical_alignment="bottom")
+        runs = f1.multiselect("Runs", sorted(b["run"].astype(str).unique()), key="rv_runs", placeholder="All runs")
+        qc = f2.selectbox("QC", ["All", "Passed QC", "Failed QC"], key="rv_qc",
+                          disabled=not b["_qc"].ne("").any())
+        search = f3.text_input("Search samples", key="rv_search", placeholder="id, sample or reference")
+        show_files = f4.toggle("File paths", key="rv_files")
+
+        # --- bulk actions (act on the rows currently shown) ---
+        rows = review.filter_rows(runs, qc, search)
+        a1, a2, a3, a4, a5 = st.columns([1.3, 1.3, 1.3, 1.3, 3])
+        label = "shown" if len(rows) != len(b) else "all"
+        if a1.button(f"Accept {label}", key="rv_acc_all", width="stretch"):
+            review.set_decisions(rows, True, False)
+        if a2.button(f"Reject {label}", key="rv_rej_all", width="stretch"):
+            review.set_decisions(rows, False, True)
+        if a3.button("Use QC", key="rv_qc_all", width="stretch", disabled=not b["_qc"].ne("").any(),
+                     help="Accept passed, reject failed (for the rows shown)"):
+            qc_rows = b.loc[rows, "_qc"]
+            review.set_decisions(list(qc_rows.index[qc_rows.eq("pass")]), True, False)
+            review.set_decisions(list(qc_rows.index[qc_rows.eq("fail")]), False, True)
+        if a4.button(f"Clear {label}", key="rv_clear_all", width="stretch"):
+            review.set_decisions(rows, False, False)
+
+        # --- table: a fixed slice per view; only its returned frame is read ---
+        sig = (tuple(runs), qc, search.strip(), bool(show_files), st.session_state.get("review_ver", 0))
+        if sig != st.session_state.get("review_sig"):
+            review.merge_current()
+            st.session_state.review_sig = sig
+            st.session_state.review_view = rows
+            st.session_state.review_key = f"rv_editor_{abs(hash(sig))}"
+        view, order, config = review.display_frame(st.session_state.review_view, show_files)
+        if view.empty:
+            st.info("No results match these filters.")
+        else:
+            edited = st.data_editor(
+                view, key=st.session_state.review_key, column_order=order, column_config=config,
+                disabled=[c for c in view.columns if c not in review.DECISION_COLS],
+                hide_index=True, num_rows="fixed", width="stretch",
+                height=min(38 + 35 * len(view), 640),
+            )
+            st.session_state.review_current = edited[review.DECISION_COLS]
+
+        d = review.current_decisions()
+        n_acc, n_rej = int((d["accept"] & ~d["reject"]).sum()), int((d["reject"] & ~d["accept"]).sum())
+        n_both = len(review.clashes(d))
+        n_none = len(d) - n_acc - n_rej - n_both
+        st.caption(f"Showing {len(view):,} of {len(b):,} · **{n_acc:,} accept** · **{n_rej:,} reject** · "
+                   f"{n_none:,} back to queue" + (f" · ⚠️ {n_both:,} with both ticked" if n_both else ""))
+
+        # --- Excel round-trip ---
+        excel_panel(b, workflow)
+
+        s1, s2, _ = st.columns([1.2, 1.2, 5])
+        if s1.button("Submit", type="primary", width="stretch", key="rv_submit"):
+            review.merge_current()
+            both = review.clashes()
+            if len(both):
+                ids = ", ".join(b.loc[both, "id_alt"].astype(str).head(10))
+                st.error(f"{len(both)} result(s) have both Accept and Reject ticked: {ids}. Untick one, then submit.")
+            elif not (review.base()["accept"] | review.base()["reject"]).any():
+                st.warning("Nothing decided yet: tick Accept or Reject for at least one result.")
+            else:
+                st.session_state.submit_requested = True
+                st.rerun()
+        if s2.button("Reset", width="stretch", key="rv_reset", help="Reload the queue and discard unsaved decisions"):
+            check_queue()
+            st.rerun()
+
+
+def excel_panel(b, workflow):
+    with st.expander("Review in Excel"):
+        st.caption("Download the results, fill in the **decision** column (accept / reject / blank) in Excel, "
+                   "then upload the file to load those decisions here. Nothing is saved until you press Submit.")
+        d = review.current_decisions()
+        summary_cols = list(st.session_state.get("inspect_summary_cols", {}))
+        file_cols = list(st.session_state.get("inspect_reportable_file_types", []))
+        try:
+            data = excel_io.build_workbook(b, d, workflow, review.queue_signature(), summary_cols, file_cols)
+            st.download_button("Download for review (.xlsx)", data=data,
+                               file_name=f"{workflow}_review_{pd.Timestamp.now():%Y%m%d_%H%M}.xlsx",
+                               mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                               key="rv_xlsx_download")
+        except Exception as e:
+            st.error(f"Couldn't build the Excel file: {e}")
+
+        up = st.file_uploader("Upload reviewed file", type=["xlsx"], key="rv_xlsx_upload")
+        if up is None:
+            st.session_state.pop("excel_preview", None)
+            return
+        token = (up.name, up.size)
+        prev = st.session_state.get("excel_preview")
+        if not prev or prev.get("token") != token:
+            prev = excel_io.parse_upload(up.getvalue(), b, workflow, review.queue_signature())
+            prev["token"] = token
+            st.session_state.excel_preview = prev
+        for p in prev["problems"]:
+            st.error(p)
+        for w in prev["warnings"]:
+            st.warning(w)
+        c = prev.get("counts") or {}
+        if c.get("matched"):
+            cur = review.current_decisions()
+            def now_of(r):
+                a, j = bool(cur.at[r, "accept"]), bool(cur.at[r, "reject"])
+                return "accept" if a and not j else ("reject" if j and not a else "")
+            changed = sum(1 for r, v in prev["changes"].items() if now_of(r) != v)
+            st.info(f"{c['matched']:,} of {c['in_file']:,} rows matched: **{c['accept']:,} accept**, "
+                    f"**{c['reject']:,} reject**, {c['blank']:,} blank (back to queue). "
+                    f"{changed:,} differ from the table now.")
+            if st.button("Apply decisions to the table", type="primary", key="rv_xlsx_apply"):
+                review.merge_current()
+                base = review.base()
+                for r, v in prev["changes"].items():
+                    base.at[r, "accept"] = v == "accept"
+                    base.at[r, "reject"] = v == "reject"
+                review.bump()
+                st.session_state.pop("excel_preview", None)
+                st.session_state.flash_review = f"Applied {c['matched']:,} decisions from {up.name}."
+                st.rerun(scope="fragment")
+        msg = st.session_state.pop("flash_review", None)
+        if msg:
+            st.success(msg)
 
 
 # ============================================================================
@@ -496,7 +467,7 @@ def classify_file_decisions():
 
     undecided_mask = ~((df_results["accept"] == True) | (df_results["reject"] == True))
     undecided_files = (
-        df_results.loc[undecided_mask, file_types]
+        df_results.loc[undecided_mask, [c for c in file_types if c in df_results.columns]]
         .stack()
         .explode()          # list cells -> one path per row; scalar cells pass through
         .dropna()
@@ -545,107 +516,102 @@ def classify_file_decisions():
 # Submission Processing
 # ============================================================================
 
-def execute_submission():
-    source_bucket = st.session_state.get('res_bucket')
-    submit_status_confirm = st.session_state.get('submit_status_confirm')
+def write_submission(df_edited, df_decided, user, source_bucket):
+    """Write the decided results and mark their files inspected.
 
-    if submit_status_confirm is None or not source_bucket:
-        return
-    elif submit_status_confirm is False:
-        reset_state(preserve_keys=["SOURCE_BUCKET", "USER", "WORKFLOW"])
-    elif submit_status_confirm is True:
+    Returns (n_results, n_files). Raises on failure; nothing is retried.
+    Unchanged from before apart from living in one function.
+    """
+    now = pd.Timestamp.now(tz="UTC")
 
-        with st.status("Processing Submission"):
-            user       = st.session_state.user
-            df_edited  = st.session_state.df_edited
-            df_decided = st.session_state.df_decided
-            if not user:
-                ui.push_message("User must be defined!")
-                return
-            try:
-                now = pd.Timestamp.now(tz="UTC")
+    # Unticked boxes can come back as None/NA from the editor.
+    accept = df_edited["accept"].eq(True)
+    reject = df_edited["reject"].eq(True)
+    df_results = df_edited[accept | reject].copy()
+    if df_results.empty:
+        raise ValueError("No results were decided.")
 
-                # --- results log ---
-                # Unticked boxes can come back as None/NA from the editor.
-                accept = df_edited["accept"].eq(True)
-                reject = df_edited["reject"].eq(True)
-                df_results = df_edited[accept | reject].copy()
-                if df_results.empty:
-                    ui.push_message("Something went wrong!")
-                    return
+    df_results["accept"] = accept[accept | reject]
+    df_results["reject"] = reject[accept | reject]
+    df_results["inspected_by"] = user
+    df_results["inspected_at"] = now
+    df_results['status'] = df_results['accept'].map({True: 'accept', False: 'reject'})
+    # One row per result: `reference` separates VAPER's per-reference
+    # rows and is "" for every other workflow (part of the merge key).
+    if "reference" not in df_results.columns:
+        df_results["reference"] = ""
+    df_results = resolve_duplicate_results(df_results)
+    if df_results is None:
+        raise ValueError("Some results share the same id/run/reference; nothing was written (see notifications).")
 
-                df_results["accept"] = accept[accept | reject]
-                df_results["reject"] = reject[accept | reject]
-                df_results["inspected_by"] = user
-                df_results["inspected_at"] = now
-                df_results['status'] = df_results['accept'].map({True: 'accept', False: 'reject'})
-                # One row per result: `reference` separates VAPER's per-reference
-                # rows and is "" for every other workflow (part of the merge key).
-                if "reference" not in df_results.columns:
-                    df_results["reference"] = ""
-                df_results = resolve_duplicate_results(df_results)
-                if df_results is None:
-                    return
+    if df_decided.empty:
+        raise ValueError("No files to mark as inspected.")
+    df_decided = df_decided.copy()
+    df_decided["inspected"] = True
+    df_decided["inspected_by"] = user
+    df_decided["inspected_at"] = now
 
-                # --- files table: update inspected -> True ---
-                if df_decided.empty:
-                    ui.push_message("Something went wrong!")
-                    return
-                df_decided["inspected"] = True
-                df_decided["inspected_by"] = user
-                df_decided["inspected_at"] = now
+    # Results first: if the files write then fails, the files stay
+    # in the queue and a resubmission updates the same results rows
+    # (merge on the result's identity, not its file paths).
+    io_ops.write_delta(
+        df=df_results,
+        uri=f"s3://{source_bucket}/{RESULTS_PREFIX}",
+        key_cols=RESULTS_TABLE_MERGE_KEYS,
+        partition_by=RESULTS_TABLE_PARTITIONS,
+        table="results",
+    )
+    write_file_decisions(df_decided, f"s3://{source_bucket}/{FILES_PREFIX}")
+    return len(df_results), len(df_decided)
 
-                # --- write changes to DB ---
-                # Results first: if the files write then fails, the files stay
-                # in the queue and a resubmission updates the same results rows
-                # (merge on the result's identity, not its file paths).
-                io_ops.write_delta(
-                    df=df_results,
-                    uri=f"s3://{source_bucket}/{RESULTS_PREFIX}",
-                    key_cols=RESULTS_TABLE_MERGE_KEYS,
-                    partition_by=RESULTS_TABLE_PARTITIONS,
-                    table="results",
-                )
 
-                write_file_decisions(df_decided, f"s3://{source_bucket}/{FILES_PREFIX}")
+@st.dialog("Confirm submission", width="large", dismissible=False)
+def submit_dialog():
+    df_edited = review.submission_frame()
+    st.session_state.df_edited = df_edited
+    classify_file_decisions()
+    df_decided = st.session_state.get("df_decided", pd.DataFrame())
+    df_undecided = st.session_state.get("df_undecided", pd.DataFrame())
 
-                # --- celebrate! ---
-                st.success("Submission successful!")
-                st.balloons()
-                reset_state()
+    acc = int(df_edited["accept"].eq(True).sum())
+    rej = int(df_edited["reject"].eq(True).sum())
+    back = len(df_edited) - acc - rej
+    c = st.columns(4)
+    c[0].metric("Accept", f"{acc:,}")
+    c[1].metric("Reject", f"{rej:,}")
+    c[2].metric("Back to queue", f"{back:,}")
+    c[3].metric("Files leaving queue", f"{len(df_decided):,}")
+    with st.expander(f"Files leaving the queue ({len(df_decided):,})"):
+        st.dataframe(df_decided, hide_index=True)
+    with st.expander(f"Files heading back to the queue ({len(df_undecided):,})"):
+        st.dataframe(df_undecided, hide_index=True)
 
-            except Exception as e:
-                ui.push_message(f"Submission failed: {e}")
-                st.exception(e)
-                st.stop()
+    b1, b2 = st.columns(2)
+    if b1.button("Confirm submission", type="primary", width="stretch"):
+        user = st.session_state.get("user")
+        if not user:
+            st.error("No username set (sidebar).")
+            return
+        try:
+            with st.spinner("Saving..."):
+                n_res, n_files = write_submission(df_edited, df_decided, user, st.session_state.res_bucket)
+        except Exception as e:
+            st.error(f"Submission failed; nothing more was written. {e}")
+            return
+        st.session_state.submit_requested = False
+        check_queue(notify_empty=True)
+        st.session_state.flash = (f"Saved {n_res:,} result(s) ({acc:,} accepted, {rej:,} rejected); "
+                                  f"{n_files:,} file(s) left the queue.")
+        st.rerun()
+    if b2.button("Cancel", width="stretch"):
+        st.session_state.submit_requested = False
+        st.rerun()
 
-def check_submission():
-    submit_status = st.session_state.get("submit_status")
 
-    if submit_status is None:
-        return
-    elif submit_status is False:
-        reset_state(preserve_keys=["SOURCE_BUCKET", "USER", "WORKFLOW"])
-    elif submit_status is True:
-        with st.container(border=True):
-            st.subheader("Check Submission (Optional)")
-            st.write("Inspect the tables below to ensure the correct files leaving / heading back to the queue.")
-            # Classify and split files
-            classify_file_decisions()
+def submission():
+    if st.session_state.get("submit_requested") and review.active():
+        submit_dialog()
 
-            # Preview changes
-            with st.expander("Files leaving the queue"):
-                st.dataframe(st.session_state.get('df_decided', pd.DataFrame()))
-            with st.expander("Files heading back to the queue"):
-                st.dataframe(st.session_state.get('df_undecided', pd.DataFrame()))
-
-            col1, col2 = st.columns(2)
-            with col1:
-                if st.button("Confirm Submission"):
-                    st.session_state.submit_status_confirm = True
-            with col2:
-                if st.button("Cancel Submission"):
-                    st.session_state.submit_status_confirm = False
 
 def import_run():
     """Import a run into the queue for inspection. This is used when the queue is empty, and the user has not yet selected a workflow."""
@@ -657,7 +623,7 @@ def import_run():
     run_to_import = st.session_state.get("import_run_input", "").strip()
 
     if not run_to_import:
-        ui.push_message("Please enter a run to import.", type="warning")
+        st.warning("Enter the run to re-open first.")
         return
     try:
         uri = f"s3://{source_bucket}/{FILES_PREFIX}"
@@ -672,10 +638,7 @@ def import_run():
         df = df[df["run"] == run_to_import]
 
         if df.empty:
-            ui.push_message(
-                f"No files found for run '{run_to_import}' in workflow '{workflow}'.",
-                type="warning",
-            )
+            st.warning(f"No files found for run '{run_to_import}' in workflow '{workflow}'.")
             return
 
         df = df.copy()  # Avoid SettingWithCopyWarning
@@ -690,4 +653,3 @@ def import_run():
     except Exception as e:
         ui.push_message(f"Failed to import run {run_to_import}: {e}", type="error")
         st.exception(e)
-    

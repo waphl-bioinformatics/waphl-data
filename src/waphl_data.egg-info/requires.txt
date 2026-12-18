@@ -1,8 +1,10 @@
 streamlit>=1.55
 pandas>=2.2
 boto3>=1.34
-s3fs
+s3fs>=2026.6.0
+fsspec>=2026.6.0
 deltalake>=1.4
+openpyxl>=3.1
 requests>=2.32
 tqdm>=4.67
 jsonschema>=4.23
@@ -12,4 +14,4 @@ tornado
 
 [test]
 pytest>=8
-moto[s3,sns,sqs]>=5
+moto[s3,server,sns,sqs]>=5

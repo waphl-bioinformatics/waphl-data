@@ -38,7 +38,20 @@ def get_trigger_key():
         if st.button("Attempt Transfer Anyway"):
             pass
 
-def run_handler(event: dict) -> None:
+def summarize_log(log: str) -> dict:
+    """Pull the headline numbers out of the gather handler's log."""
+    import re
+    out = {}
+    m = re.search(r"Wrote (\d+) rows to Delta", log)
+    out["files_recorded"] = int(m.group(1)) if m else None
+    m = re.search(r"Enqueuing (\d+) jobs", log)
+    out["copies_queued"] = int(m.group(1)) if m else (0 if "Nothing to transfer" in log else None)
+    out["already_present"] = "All files already exist" in log
+    return out
+
+
+def run_handler(event: dict) -> dict:
+    """Run the gather handler; returns {"stdout", "stderr", "summary"}."""
     from prod2res.gather import lambda_function
 
     stdout_buf = io.StringIO()
@@ -47,8 +60,6 @@ def run_handler(event: dict) -> None:
     with contextlib.redirect_stdout(stdout_buf), contextlib.redirect_stderr(stderr_buf):
         lambda_function.handler(event, None)
 
-    if stdout_buf.getvalue():
-        st.code(stdout_buf.getvalue())
-    if stderr_buf.getvalue():
-        st.warning(stderr_buf.getvalue())
+    log = stdout_buf.getvalue()
+    return {"stdout": log, "stderr": stderr_buf.getvalue(), "summary": summarize_log(log)}
     
