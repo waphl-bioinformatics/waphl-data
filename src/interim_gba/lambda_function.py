@@ -19,8 +19,10 @@ S3      = SESSION.client("s3")
 RESULTS_PREFIX = io_ops.RESULTS_PREFIX
 
 SOURCE_TABLE_URI   = f"s3://{RES_BUCKET}/{RESULTS_PREFIX}"
-WORKFLOW_ALT_VALUE = "phoenix"
-OUTPUT_KEY         = "tables/gba.csv"
+# Comma-separated workflow_alt values to export (env WORKFLOW_ALT_VALUE).
+WORKFLOW_ALT_VALUES = [w.strip() for w in os.environ.get("WORKFLOW_ALT_VALUE", "phoenix,theiaprok").split(",")
+                       if w.strip()]
+OUTPUT_KEY         = os.environ.get("OUTPUT_KEY", "tables/gba.csv")
 
 # ----- Utility ----- #
 def log_print(msg: Any) -> None:
@@ -32,15 +34,17 @@ def storage_options() -> dict:
     return {"AWS_REGION": region} if region else {}
 
 # ----- Core Logic ----- #
-def read_table(uri: str, workflow_alt: str) -> pd.DataFrame:
-    """Read a Delta table filtered to a single workflow_alt value."""
-    log_print(f"Reading {uri} where workflow_alt={workflow_alt}")
+def read_table(uri: str, workflow_alts) -> pd.DataFrame:
+    """Read a Delta table filtered to the given workflow_alt values."""
+    workflow_alts = [workflow_alts] if isinstance(workflow_alts, str) else list(workflow_alts)
+    log_print(f"Reading {uri} where workflow_alt in {workflow_alts}")
     df = io_ops.read_delta_as_pandas(
         uri,
-        filters=[("workflow_alt", "=", workflow_alt)],
+        filters=[("workflow_alt", "in", workflow_alts)],
         storage_options=storage_options(),
     )
-    log_print(f"Rows read: {len(df)}")
+    counts = df["workflow_alt"].value_counts().to_dict() if "workflow_alt" in df.columns else {}
+    log_print(f"Rows read: {len(df)} {counts}")
     return df
 
 def to_legacy_text(df: pd.DataFrame) -> pd.DataFrame:
@@ -73,7 +77,7 @@ def write_csv(df: pd.DataFrame, bucket: str, key: str) -> str:
 # ----- Lambda Handler ----- #
 def handler(event, context):
     try:
-        df = read_table(SOURCE_TABLE_URI, WORKFLOW_ALT_VALUE)
+        df = read_table(SOURCE_TABLE_URI, WORKFLOW_ALT_VALUES)
     except Exception as e:
         log_print(f"Delta read failed: {e}")
         sys.exit(1)

@@ -32,3 +32,18 @@ def test_gba_export_keeps_text_format():
     assert out.loc[0, "raw_reads"] == "['s3://b/a', 's3://b/b']"
     assert out.to_csv(index=False).splitlines()[1].split(",")[-2] == "5123456"
     assert out.loc[0, "inspected_at"].startswith("2026-12-17T10:00:00")
+
+
+def test_gba_export_reads_phoenix_and_theiaprok(tmp_path):
+    os.environ.setdefault("RES_BUCKET", "res-bucket")
+    from deltalake import write_deltalake
+    from interim_gba import lambda_function as gba
+    assert gba.WORKFLOW_ALT_VALUES == ["phoenix", "theiaprok"]   # default without the env setting
+    rows = pd.DataFrame({"id": ["a", "b", "c", "d"], "run": ["R1"] * 4,
+                         "workflow_alt": ["phoenix", "theiaprok", "vaper", "phoenix"]})
+    for name, parts in (("partitioned", ["workflow_alt"]), ("flat", None)):
+        uri = str(tmp_path / name)
+        write_deltalake(uri, rows, partition_by=parts)
+        out = gba.read_table(uri, gba.WORKFLOW_ALT_VALUES)
+        assert sorted(out["id"]) == ["a", "b", "d"], name
+        assert sorted(gba.read_table(uri, "theiaprok")["id"]) == ["b"]
