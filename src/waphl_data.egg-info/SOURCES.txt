@@ -12,6 +12,8 @@ src/dashboard/inspect/review.py
 src/dashboard/inspect/ui.py
 src/dashboard/inspect/utils.py
 src/dashboard/inspect/workflow_specific_functions.py
+src/dashboard/metrics/__init__.py
+src/dashboard/metrics/core.py
 src/dashboard/transfer/__init__.py
 src/dashboard/transfer/ui.py
 src/dashboard/transfer/import_csv/import_csv.py
@@ -56,6 +58,7 @@ tests/test_dashboard_helpers.py
 tests/test_dashboard_shared_files.py
 tests/test_gba_compare.py
 tests/test_interim_gba_legacy.py
+tests/test_metrics.py
 tests/test_notify_and_export.py
 tests/test_retrigger_terra.py
 tests/test_run_timestamp.py
