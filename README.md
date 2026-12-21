@@ -209,6 +209,17 @@ flowchart TD
    ```
    Delete the file afterwards.
 
+**Testing or debugging locally:** `helpers/bs2res_local.py` runs the same code on your machine against the real
+BaseSpace API, writing nothing to AWS. `inspect` shows every step for one run (FASTQ generations, files per sample
+and read, files that don't match the Illumina naming pattern, the sample sheet); `copy --samples 2` runs the copy
+job into a local folder.
+
+```bash
+PYTHONPATH=src python helpers/bs2res_local.py runs
+PYTHONPATH=src python helpers/bs2res_local.py inspect --run <run id>
+PYTHONPATH=src python helpers/bs2res_local.py copy --run <run id> --out ./bs2res-test --samples 2
+```
+
 To re-sync specific runs regardless of the cache, invoke `bs2res-gather` with
 `{"runs": [{"env": "main", "run_id": "123456789"}], "force": true}`.
 

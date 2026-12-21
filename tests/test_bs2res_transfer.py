@@ -38,7 +38,7 @@ class FakeBS:
         return {"Id": run_id, "ExperimentName": "241205_VH00123_0042", "Status": "Complete",
                 "DateCreated": "2026-12-01T08:00:00Z"}
 
-    def fastq_datasets(self, run_id):
+    def fastq_datasets(self, run_id, dataset_types=None):
         return self._datasets
 
     def run_files(self, run_id):
