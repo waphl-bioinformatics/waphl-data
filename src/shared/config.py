@@ -83,7 +83,7 @@ class BaseSpaceSettings:
     lookback_days: int = 30
     max_new_runs: int = 3
     run_statuses: List[str] = field(default_factory=lambda: ["Complete"])
-    dataset_types: str = "illumina.fastq.v1.8"
+    dataset_types: str = "common.fastq"     # BaseSpace FASTQ dataset type (comma-separate several)
     reads: List[str] = field(default_factory=lambda: ["R1", "R2"])
     max_workers: int = 4
     count_reads: bool = True
