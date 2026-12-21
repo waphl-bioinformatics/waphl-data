@@ -12,6 +12,10 @@ TRANSFER_NOTIFICATION_EMAIL=
 VALIDATION_NOTIFICATION_EMAIL=
 # true to create the BaseSpace workflow and its <stack>/basespace secret
 ENABLE_BASESPACE=false
+# ENABLED to run the interim GBA export on its schedule. It writes to the
+# interim_gba.output_key setting (default tables/gba.csv): set that to a test
+# file first, e.g. helpers/waphl_config.py set interim_gba.output_key=tables/gba.test.csv
+INTERIM_GBA_SCHEDULE_STATE=DISABLED
 # Terra project/workspaces and other settings: /<stack>/config parameter.
 # Google and BaseSpace credentials: <stack>/google-credentials and
 # <stack>/basespace secrets. See README "Secrets and configuration".
@@ -62,6 +66,10 @@ cat <<EOF > parameters-prod2res.json
   {
     "ParameterKey": "InterimGbaFunctionImageTag",
     "ParameterValue": "${STACK_VERSION}"
+  },
+  {
+    "ParameterKey": "InterimGbaScheduleState",
+    "ParameterValue": "${INTERIM_GBA_SCHEDULE_STATE}"
   },
   {
     "ParameterKey": "EnableBaseSpace",

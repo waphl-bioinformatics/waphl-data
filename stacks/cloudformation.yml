@@ -123,6 +123,13 @@ Parameters:
     Type: String
     Default: rate(2 hours)
     Description: "[TEMPORARY] Schedule on which the interim GBA CSV export runs"
+  InterimGbaScheduleState:
+    Type: String
+    Default: DISABLED
+    AllowedValues: [ENABLED, DISABLED]
+    Description: >-
+      [TEMPORARY] Whether the interim GBA export runs on its schedule. It writes to the
+      interim_gba.output_key setting (default tables/gba.csv); point that at a test file first.
 
 Conditions:
   HasTransferEmail: !Not [!Equals [!Ref TransferNotificationEmail, ""]]
@@ -1153,7 +1160,7 @@ Resources:
       Name: !Sub "${InterimGbaFunction}_cron"
       Description: "[TEMPORARY] Triggers the interim GBA CSV export on a schedule"
       ScheduleExpression: !Ref InterimGbaScheduleExpression
-      State: DISABLED
+      State: !Ref InterimGbaScheduleState
       Targets:
         - Arn: !GetAtt InterimGbaFunctionLambda.Arn
           Id: InterimGbaLambdaTarget

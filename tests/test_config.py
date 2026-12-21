@@ -258,3 +258,18 @@ def test_terra_gather_uses_settings_and_passes_no_credentials(monkeypatch):
     monkeypatch.setenv(config.GOOGLE_SECRET_ENV, "arn:aws:secretsmanager:us-west-2:1:secret:missing")
     monkeypatch.setattr(lf, "set_google_credentials", lambda: (_ for _ in ()).throw(AssertionError("called")))
     assert lf.handler(None, None) is None
+
+
+def test_interim_gba_writes_to_configured_test_file(monkeypatch, tmp_path):
+    from interim_gba import lambda_function as gba
+    import pandas as pd
+    written = {}
+    monkeypatch.setattr(gba, "build_from_tables", lambda uri, wfs: (written.update(uri=uri, wfs=wfs), pd.DataFrame())[1])
+    monkeypatch.setattr(gba, "write_text", lambda text, bucket, key: written.update(bucket=bucket, key=key))
+    f = tmp_path / "c.json"
+    f.write_text(json.dumps({"interim_gba": {"output_key": "tables/gba.test.csv"}}))
+    monkeypatch.setenv(config.CONFIG_FILE_ENV, str(f))
+    with config.override_env(RES_BUCKET="res"):
+        gba.handler({}, None)
+    assert written["bucket"] == "res" and written["key"] == "tables/gba.test.csv"
+    assert written["uri"] == "s3://res/tables/results/" or written["uri"].startswith("s3://res/")

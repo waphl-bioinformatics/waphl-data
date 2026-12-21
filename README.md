@@ -265,6 +265,17 @@ Settings keys: `terra.project`, `terra.workspaces`, `terra.max_new_runs`, `terra
 3. Redeploy the dashboard (`dashboard/build-rsconnect.sh`). It now needs only `WAPHL_STACK`, and its AWS key
    needs `ssm:GetParameter` on `/<stack>/stack` and `/<stack>/config`.
 
+**Interim GBA export (temporary):** it writes to `interim_gba.output_key` (default `tables/gba.csv`). To test it
+without touching the real file, point it at a test file first, then turn its schedule on with
+`INTERIM_GBA_SCHEDULE_STATE=ENABLED` in `stacks/update-stack.sh`:
+
+```bash
+PYTHONPATH=src python helpers/waphl_config.py set interim_gba.output_key=tables/gba.test.csv
+aws lambda invoke --function-name interim-gba /tmp/out.json      # one run now, without waiting for the schedule
+```
+
+When it's ready, `unset interim_gba.output_key` to write `tables/gba.csv` again.
+
 **Local runs and tests:** `WAPHL_CONFIG_FILE` (a settings JSON file), `GOOGLE_CREDENTIALS_FILE` (a key file) and
 `BASESPACE_ENVIRONMENTS` (JSON) replace the parameter and secrets. The old variable names (`TERRA_PROJECT`,
 `TERRA_WORKSPACES`, `LOOKBACK_DAYS`, …) still override single settings.
