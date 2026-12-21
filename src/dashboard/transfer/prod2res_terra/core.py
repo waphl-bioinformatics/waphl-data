@@ -7,7 +7,8 @@ import io
 import os
 import boto3
 
-from shared import io_ops
+from dashboard import utils
+from shared import config, io_ops
 
 TERRA_CACHE_PREFIX = io_ops.TERRA_CACHE_PREFIX
 
@@ -20,18 +21,22 @@ def run_handler() -> None:
     if not res_bucket or not job_queue or not job_definition:
         return
 
-    os.environ.update({
-        "DEST_BUCKET":   res_bucket,
-        "JOB_QUEUE":     job_queue,
-        "JOB_DEFINITION": job_definition
-    })
-
     from prod2res_terra.gather import lambda_function
 
     stdout_buf = io.StringIO()
     stderr_buf = io.StringIO()
 
-    with contextlib.redirect_stdout(stdout_buf), contextlib.redirect_stderr(stderr_buf):
+    # Values for this user's call only: never change os.environ in the dashboard.
+    overrides = {
+        "DEST_BUCKET": res_bucket,
+        "JOB_QUEUE": job_queue,
+        "JOB_DEFINITION": job_definition,
+        "TERRA_PROJECT": st.session_state.get("terra_project"),
+        "TERRA_WORKSPACES": st.session_state.get("terra_workspaces"),
+        "GOOGLE_CREDENTIALS_SECRET": utils.default("google_secret", "GOOGLE_CREDENTIALS_SECRET"),
+    }
+    with config.override_env(**overrides), \
+            contextlib.redirect_stdout(stdout_buf), contextlib.redirect_stderr(stderr_buf):
         lambda_function.handler(None, None)
 
     if stdout_buf.getvalue():
@@ -72,7 +77,7 @@ def submit_batch_job() -> bool:
     """Submit an AWS Batch job for a Terra submission."""
     keys = [
         "terra_project", "p2rt_terra_workspace", "p2rt_job_queue", "p2rt_job_definition",
-        "res_bucket", "gcs_credentials_uri", "p2rt_workflow_name",
+        "res_bucket", "p2rt_workflow_name",
         "p2rt_submissionentity", "p2rt_submissiontime", "p2rt_submissionid",
     ]
     s = st.session_state
@@ -98,7 +103,6 @@ def submit_batch_job() -> bool:
                     {"name": "TERRA_SUBMISSIONENTITY",  "value": s.p2rt_submissionentity},
                     {"name": "TERRA_SUBMISSIONTIME",    "value": s.p2rt_submissiontime},
                     {"name": "DEST_BUCKET",             "value": s.res_bucket},
-                    {"name": "GCS_CREDENTIALS_URI",     "value": s.gcs_credentials_uri},
                 ]
             },
         )

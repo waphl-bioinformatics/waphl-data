@@ -54,15 +54,9 @@ Parameters:
     Type: String
     Default: latest
     Description: ECR Image tag to use for Terra copy function
-  TerraProject:
-    Type: String
-    Description: Google Cloud project name used for Terra.bio account
-  TerraWorkspaces:
-    Type: String
-    Description: Comma-separated list of Terra.bio workspaces (no spaces). E.g., workspace1,workspace2,...
-  GoogleCloudCredentials:
-    Type: String
-    Description: URI path to JSON file containing Google Cloud Storage credentials for the Terra.bio account in DestBucket
+  # Terra project and workspaces are settings in the config parameter
+  # (/<stack>/config: terra.project, terra.workspaces); the Google
+  # credentials live in the <stack>/google-credentials secret.
 
   #========================================================#
   #                 BASESPACE TO AWS WORKFLOW              #
@@ -83,21 +77,17 @@ Parameters:
     Type: String
     Default: latest
     Description: ECR Image tag to use for the BaseSpace copy job
-  BaseSpaceSecretArn:
+  EnableBaseSpace:
     Type: String
-    Default: ""
+    Default: "false"
+    AllowedValues: ["true", "false"]
     Description: >-
-      ARN of a Secrets Manager secret listing the BaseSpace environments as JSON:
-      {"environments": [{"name": "...", "api_server": "https://api....", "access_token": "..."}]}.
-      Leave blank to skip the BaseSpace workflow.
+      Create the BaseSpace workflow and its <stack>/basespace secret. Put the environments in the
+      secret afterwards: {"environments": [{"name": "...", "api_server": "https://api....", "access_token": "..."}]}.
   BaseSpaceScheduleExpression:
     Type: String
     Default: rate(1 hour)
     Description: How often BaseSpace is checked for new or requeued runs
-  BaseSpaceLookbackDays:
-    Type: Number
-    Default: 30
-    Description: Runs created within this many days are checked (requeues of older runs are not picked up)
 
   #========================================================#
   #           NOTIFICATIONS AND VALIDATION                 #
@@ -133,13 +123,75 @@ Parameters:
     Type: String
     Default: rate(2 hours)
     Description: "[TEMPORARY] Schedule on which the interim GBA CSV export runs"
+  InterimGbaScheduleState:
+    Type: String
+    Default: DISABLED
+    AllowedValues: [ENABLED, DISABLED]
+    Description: >-
+      [TEMPORARY] Whether the interim GBA export runs on its schedule. It writes to the
+      interim_gba.output_key setting (default tables/gba.csv); point that at a test file first.
 
 Conditions:
   HasTransferEmail: !Not [!Equals [!Ref TransferNotificationEmail, ""]]
   HasValidationEmail: !Not [!Equals [!Ref ValidationNotificationEmail, ""]]
-  HasBaseSpace: !Not [!Equals [!Ref BaseSpaceSecretArn, ""]]
+  HasBaseSpace: !Equals [!Ref EnableBaseSpace, "true"]
 
 Resources:
+
+  #========================================================#
+  #              SECRETS AND CONFIGURATION                 #
+  #========================================================#
+  # Created empty; values are set outside the template (README: Secrets and
+  # configuration) so no secret ever appears in CloudFormation. Keep the
+  # placeholder values below unchanged: changing them would overwrite what's
+  # stored on the next deploy. Retained if the stack is deleted or replaced.
+  GoogleCredentialsSecret:
+    Type: AWS::SecretsManager::Secret
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      Name: !Sub "${AWS::StackName}/google-credentials"
+      Description: Google credentials JSON for Terra.bio and GCS (service account key or authorized user)
+      SecretString: "{}"
+
+  BaseSpaceSecret:
+    Type: AWS::SecretsManager::Secret
+    Condition: HasBaseSpace
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      Name: !Sub "${AWS::StackName}/basespace"
+      Description: 'BaseSpace environments and access tokens: {"environments": [{"name", "api_server", "access_token"}]}'
+      SecretString: "{}"
+
+  # Settings people tune (Terra workspaces, BaseSpace lookback, ...). Anything
+  # not set uses the default in src/shared/config.py.
+  ConfigParameter:
+    Type: AWS::SSM::Parameter
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      Name: !Sub "/${AWS::StackName}/config"
+      Type: String
+      Description: waphl-data settings (JSON); see src/shared/config.py for keys and defaults
+      Value: "{}"
+
+  # Resource names the stack creates, for the dashboard and helpers (they run
+  # outside the stack and only need WAPHL_STACK). Rewritten on every deploy.
+  StackParameter:
+    Type: AWS::SSM::Parameter
+    Properties:
+      Name: !Sub "/${AWS::StackName}/stack"
+      Type: String
+      Description: waphl-data stack wiring (JSON), managed by CloudFormation
+      Value: !Sub
+        - |-
+          {"prod_bucket": "${SourceBucket}", "res_bucket": "${DestBucket}",
+           "p2r_queue_url": "${GatherQueue}",
+           "p2rt_job_queue": "${TerraCopyBatchQueue}", "p2rt_job_definition": "${TerraCopyBatchJob}",
+           "google_secret": "${GoogleCredentialsSecret}", "basespace_secret": "${BaseSpaceSecretRef}",
+           "config_parameter": "/${AWS::StackName}/config"}
+        - BaseSpaceSecretRef: !If [HasBaseSpace, !Ref BaseSpaceSecret, ""]
 
   #========================================================#
   #                    NOTIFICATIONS                       #
@@ -173,11 +225,38 @@ Resources:
       Endpoint: !Ref ValidationNotificationEmail
 
   # EventBridge (Batch failures) and CloudWatch (DLQ alarm) publish to the topics.
-  NotificationsTopicPolicy:
+  # SNS rejects a policy statement that names more than one topic, so each
+  # topic gets its own policy.
+  TransferNotificationsTopicPolicy:
     Type: AWS::SNS::TopicPolicy
     Properties:
       Topics:
         - !Ref TransferNotificationsTopic
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: AllowEventBridgeAndCloudWatch
+            Effect: Allow
+            Principal:
+              Service:
+                - events.amazonaws.com
+                - cloudwatch.amazonaws.com
+            Action: sns:Publish
+            Resource: !Ref TransferNotificationsTopic
+            Condition:
+              StringEquals:
+                aws:SourceAccount: !Ref AWS::AccountId
+          - Sid: AllowAccountPublish
+            Effect: Allow
+            Principal:
+              AWS: !Sub "arn:aws:iam::${AWS::AccountId}:root"
+            Action: sns:Publish
+            Resource: !Ref TransferNotificationsTopic
+
+  ValidationNotificationsTopicPolicy:
+    Type: AWS::SNS::TopicPolicy
+    Properties:
+      Topics:
         - !Ref ValidationNotificationsTopic
       PolicyDocument:
         Version: "2012-10-17"
@@ -189,9 +268,7 @@ Resources:
                 - events.amazonaws.com
                 - cloudwatch.amazonaws.com
             Action: sns:Publish
-            Resource:
-              - !Ref TransferNotificationsTopic
-              - !Ref ValidationNotificationsTopic
+            Resource: !Ref ValidationNotificationsTopic
             Condition:
               StringEquals:
                 aws:SourceAccount: !Ref AWS::AccountId
@@ -200,9 +277,7 @@ Resources:
             Principal:
               AWS: !Sub "arn:aws:iam::${AWS::AccountId}:root"
             Action: sns:Publish
-            Resource:
-              - !Ref TransferNotificationsTopic
-              - !Ref ValidationNotificationsTopic
+            Resource: !Ref ValidationNotificationsTopic
 
   #========================================================#
   #                    AWS TO AWS WORKFLOW                 #
@@ -476,6 +551,10 @@ Resources:
                 Action:
                   - sns:Publish
                 Resource: !Ref TransferNotificationsTopic
+              - Effect: Allow
+                Action:
+                  - secretsmanager:GetSecretValue
+                Resource: !Ref GoogleCredentialsSecret
 
   TerraCopyBatchExecutionRole:
     Type: AWS::IAM::Role
@@ -513,8 +592,8 @@ Resources:
         Environment:
           - Name: DEST_BUCKET
             Value: !Ref DestBucket
-          - Name: GOOGLE_CLOUD_CREDENTIALS
-            Value: !Ref GoogleCloudCredentials
+          - Name: GOOGLE_CREDENTIALS_SECRET
+            Value: !Ref GoogleCredentialsSecret
           - Name: NOTIFY_TOPIC_ARN
             Value: !Ref TransferNotificationsTopic
         JobRoleArn: !GetAtt TerraCopyBatchRole.Arn
@@ -595,6 +674,15 @@ Resources:
                   - s3:PutObject
                   - s3:DeleteObject
                 Resource: !Sub "arn:aws:s3:::${DestBucket}/*"
+              - Effect: Allow
+                Action:
+                  - secretsmanager:GetSecretValue
+                Resource: !Ref GoogleCredentialsSecret
+              # Settings: /<stack>/config
+              - Effect: Allow
+                Action:
+                  - ssm:GetParameter
+                Resource: !Sub "arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter/${AWS::StackName}/config"
 
 
   TerraGatherFunctionLambda:
@@ -612,9 +700,8 @@ Resources:
           DEST_BUCKET: !Ref DestBucket
           JOB_DEFINITION: !Ref TerraCopyBatchJob
           JOB_QUEUE: !Ref TerraCopyBatchQueue
-          GOOGLE_CLOUD_CREDENTIALS: !Ref GoogleCloudCredentials
-          TERRA_WORKSPACES: !Ref TerraWorkspaces
-          TERRA_PROJECT: !Ref TerraProject
+          GOOGLE_CREDENTIALS_SECRET: !Ref GoogleCredentialsSecret
+          WAPHL_CONFIG_PARAMETER: !Ref ConfigParameter
 
   # Terra copy jobs that crash never reach their own completion email.
   TerraCopyJobFailedRule:
@@ -683,7 +770,12 @@ Resources:
               - Effect: Allow
                 Action:
                   - secretsmanager:GetSecretValue
-                Resource: !Ref BaseSpaceSecretArn
+                Resource: !Ref BaseSpaceSecret
+              # Settings: /<stack>/config
+              - Effect: Allow
+                Action:
+                  - ssm:GetParameter
+                Resource: !Sub "arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter/${AWS::StackName}/config"
               - Effect: Allow
                 Action:
                   - sns:Publish
@@ -718,7 +810,9 @@ Resources:
           - Name: DEST_BUCKET
             Value: !Ref DestBucket
           - Name: BASESPACE_SECRET_ARN
-            Value: !Ref BaseSpaceSecretArn
+            Value: !Ref BaseSpaceSecret
+          - Name: WAPHL_CONFIG_PARAMETER
+            Value: !Ref ConfigParameter
           - Name: NOTIFY_TOPIC_ARN
             Value: !Ref TransferNotificationsTopic
         JobRoleArn: !GetAtt BaseSpaceCopyBatchRole.Arn
@@ -768,7 +862,12 @@ Resources:
               - Effect: Allow
                 Action:
                   - secretsmanager:GetSecretValue
-                Resource: !Ref BaseSpaceSecretArn
+                Resource: !Ref BaseSpaceSecret
+              # Settings: /<stack>/config
+              - Effect: Allow
+                Action:
+                  - ssm:GetParameter
+                Resource: !Sub "arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter/${AWS::StackName}/config"
               - Effect: Allow
                 Action:
                   - s3:ListBucket
@@ -797,8 +896,8 @@ Resources:
           DEST_BUCKET: !Ref DestBucket
           JOB_DEFINITION: !Ref BaseSpaceCopyBatchJob
           JOB_QUEUE: !Ref TerraCopyBatchQueue
-          BASESPACE_SECRET_ARN: !Ref BaseSpaceSecretArn
-          LOOKBACK_DAYS: !Ref BaseSpaceLookbackDays
+          BASESPACE_SECRET_ARN: !Ref BaseSpaceSecret
+          WAPHL_CONFIG_PARAMETER: !Ref ConfigParameter
 
   BaseSpaceGatherCronRule:
     Type: AWS::Events::Rule
@@ -1032,6 +1131,11 @@ Resources:
                 Action:
                   - s3:PutObject
                 Resource: !Sub "arn:aws:s3:::${DestBucket}/*"
+              # Settings: /<stack>/config
+              - Effect: Allow
+                Action:
+                  - ssm:GetParameter
+                Resource: !Sub "arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter/${AWS::StackName}/config"
 
   InterimGbaFunctionLambda:
     Type: AWS::Lambda::Function
@@ -1045,11 +1149,10 @@ Resources:
       Timeout: 900
       Environment:
         Variables:
-          # TEMPORARY: exports these workflow_alt values (comma-separated) from the results table to
-          # tables/gba.csv, in the legacy gba column format
+          # TEMPORARY: exports the workflow_alt values in setting interim_gba.workflows from the
+          # results table to interim_gba.output_key, in the legacy gba column format
           RES_BUCKET: !Ref DestBucket
-          WORKFLOW_ALT_VALUE: phoenix,theiaprok
-          OUTPUT_KEY: tables/gba.csv
+          WAPHL_CONFIG_PARAMETER: !Ref ConfigParameter
 
   InterimGbaScheduleRule:
     Type: AWS::Events::Rule
@@ -1057,7 +1160,7 @@ Resources:
       Name: !Sub "${InterimGbaFunction}_cron"
       Description: "[TEMPORARY] Triggers the interim GBA CSV export on a schedule"
       ScheduleExpression: !Ref InterimGbaScheduleExpression
-      State: DISABLED
+      State: !Ref InterimGbaScheduleState
       Targets:
         - Arn: !GetAtt InterimGbaFunctionLambda.Arn
           Id: InterimGbaLambdaTarget

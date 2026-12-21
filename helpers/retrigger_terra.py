@@ -67,12 +67,13 @@ Usage (repo root; AWS credentials for the results bucket and batch:SubmitJob/Lis
   PYTHONPATH=src python helpers/retrigger_terra.py --bucket <res-bucket> --requeue-only --apply
 
 The job queue and definition are the gather job's JOB_QUEUE / JOB_DEFINITION
-(env vars of the same names are used when the options are left out). Google
-credentials come from the job definition's GOOGLE_CLOUD_CREDENTIALS default;
-pass --google-credentials s3://... to override. The Terra search runs on this
-machine and needs Google credentials there too: --google-credentials (an s3://
-URI, as the gather job uses, or a local key file), or GOOGLE_CLOUD_CREDENTIALS,
-or application default credentials (gcloud auth application-default login).
+(env vars of the same names, or the stack's published wiring with WAPHL_STACK
+set, are used when the options are left out). The Terra project and workspaces
+default to the stack's settings (terra.project / terra.workspaces). Copy jobs
+read Google credentials from the stack's credentials secret. The Terra search
+runs on this machine and needs Google credentials too: --google-credentials (a
+local key file or a secret name/ARN), else the stack's credentials secret, else
+application default credentials (gcloud auth application-default login).
 --no-terra-search uses the cache alone.
 """
 from __future__ import annotations
@@ -186,20 +187,11 @@ SUBMISSION_COLS = ["project", "workspace", "entity_type", "workflow_name", "subm
 
 
 def set_google_credentials(src: str | None) -> None:
-    """Google credentials for the Terra API: an s3:// URI (downloaded, like the
-    gather job does), a local JSON key file, or nothing (application default
-    credentials, e.g. after `gcloud auth application-default login`)."""
-    if not src:
-        return
-    if src.startswith("s3://"):
-        import tempfile
-        import boto3
-        b, k = src[5:].split("/", 1)
-        local = os.path.join(tempfile.mkdtemp(), "google_credentials.json")
-        boto3.client("s3").download_file(b, k, local)
-        os.chmod(local, 0o600)
-        src = local
-    os.environ["GOOGLE_APPLICATION_CREDENTIALS"] = src
+    """Google credentials for the Terra API: a local JSON key file or a secret
+    name/ARN; otherwise the stack's credentials secret, else application
+    default credentials (e.g. after `gcloud auth application-default login`)."""
+    from shared import config
+    config.use_google_credentials(source=src)
 
 
 def parse_submission(project: str, workspace: str, s: dict, entity_types) -> dict:
@@ -453,13 +445,11 @@ class Batch:
         n = self.in_flight()
         return None if n is None else len(n)
 
-    def submit(self, row, bucket, google_credentials=None) -> str:
+    def submit(self, row, bucket) -> str:
         env = {"TERRA_PROJECT": row["project"], "TERRA_WORKSPACE": row["workspace"],
                "TERRA_SUBMISSIONID": row["submission_id"], "TERRA_WORKFLOW": row["workflow_name"],
                "TERRA_SUBMISSIONENTITY": row["run_entity"], "TERRA_SUBMISSIONTIME": row["submission_time"],
                "DEST_BUCKET": bucket}
-        if google_credentials:
-            env["GOOGLE_CLOUD_CREDENTIALS"] = google_credentials
         r = self.c.submit_job(jobName=row["job_name"], jobQueue=self.queue, jobDefinition=self.definition,
                               containerOverrides={"environment": [{"name": k, "value": str(v)} for k, v in env.items()]})
         return r["jobId"]
@@ -486,7 +476,7 @@ def wait_for_slot(batch: Batch, max_running: int, sleep=time.sleep) -> None:
 
 
 def run_submissions(plan: pd.DataFrame, cache: pd.DataFrame, batch: Batch, bucket: str, out: str,
-                    max_running=1, delay_min=5.0, limit=None, google_credentials=None,
+                    max_running=1, delay_min=5.0, limit=None,
                     wait_at_end=True, sleep=time.sleep) -> pd.DataFrame:
     # The job needs the cache's entity_type exactly as written (case included).
     ent = cache.drop_duplicates("submission_id").set_index("submission_id")["entity_type"]
@@ -506,7 +496,7 @@ def run_submissions(plan: pd.DataFrame, cache: pd.DataFrame, batch: Batch, bucke
             continue
         row["run_entity"] = ent.get(row["submission_id"], row["run"])
         try:
-            plan.loc[i, "job_id"] = batch.submit(row, bucket, google_credentials)
+            plan.loc[i, "job_id"] = batch.submit(row, bucket)
             plan.loc[i, "action"] = "submitted"
             log(f"[{n}/{len(todo)}] submitted {row['run']} ({row['workflow_name']}, {row['submission_id'][:8]})")
         except Exception as e:
@@ -541,17 +531,22 @@ def main(argv=None) -> int:
     ap.add_argument("--workflow-regex", help="Terra workflow names to use, a regex (default: any workflow with a scheme, or the --workflow-alt)")
     ap.add_argument("--force-run", nargs="+", default=[], help="submit these runs to Terra whatever the plan says")
     ap.add_argument("--requeue-only", action="store_true", help="with --apply, only requeue; submit nothing")
-    ap.add_argument("--job-queue", default=os.environ.get("JOB_QUEUE"))
-    ap.add_argument("--job-definition", default=os.environ.get("JOB_DEFINITION"))
-    ap.add_argument("--terra-project", default=os.environ.get("TERRA_PROJECT"),
-                    help="Terra billing project (default: env TERRA_PROJECT)")
-    ap.add_argument("--workspaces", nargs="+",
-                    default=[w for w in os.environ.get("TERRA_WORKSPACES", "").split(",") if w.strip()],
-                    help="Terra workspaces to search (default: env TERRA_WORKSPACES, comma-separated)")
+    from shared import config
+    wiring = config.stack_outputs()
+    try:
+        terra = config.settings().terra
+    except config.ConfigError:
+        terra = config.TerraSettings()
+    ap.add_argument("--job-queue", default=os.environ.get("JOB_QUEUE") or wiring.get("p2rt_job_queue"))
+    ap.add_argument("--job-definition", default=os.environ.get("JOB_DEFINITION") or wiring.get("p2rt_job_definition"))
+    ap.add_argument("--terra-project", default=terra.project or None,
+                    help="Terra billing project (default: setting terra.project, or env TERRA_PROJECT)")
+    ap.add_argument("--workspaces", nargs="+", default=terra.workspaces,
+                    help="Terra workspaces to search (default: setting terra.workspaces, or env TERRA_WORKSPACES)")
     ap.add_argument("--no-terra-search", action="store_true", help="use only the Terra cache table")
-    ap.add_argument("--google-credentials", default=os.environ.get("GOOGLE_CLOUD_CREDENTIALS"),
-                    help="Google credentials: s3:// URI or local JSON key (default: env GOOGLE_CLOUD_CREDENTIALS, "
-                         "else application default credentials). An s3:// URI is also passed to the copy jobs.")
+    ap.add_argument("--google-credentials",
+                    help="Google credentials for the Terra search: a local JSON key or a secret name/ARN "
+                         "(default: the stack's credentials secret, else application default credentials)")
     ap.add_argument("--max-running", type=int, default=1, help="copy jobs allowed on the queue at once (default 1)")
     ap.add_argument("--delay", type=float, default=5.0, help="minutes to wait between submissions (default 5)")
     ap.add_argument("--limit", type=int, help="submit at most this many runs")
@@ -642,9 +637,8 @@ def main(argv=None) -> int:
     if not submitting:
         print("--requeue-only: nothing submitted.")
         return 0
-    job_creds = a.google_credentials if (a.google_credentials or "").startswith("s3://") else None
     plan = run_submissions(plan, cache, batch, bucket, a.out, a.max_running, a.delay, a.limit,
-                           job_creds, wait_at_end=not a.no_wait)
+                           wait_at_end=not a.no_wait)
     done = plan["action"].value_counts()
     print(f"\nsubmitted {int(done.get('submitted', 0)):,}, failed to submit {int(done.get('submit_failed', 0)):,}")
     js = plan.loc[plan["action"] == "submitted", "job_status"].value_counts()

@@ -5,7 +5,7 @@ import boto3
 import pandas as pd
 from moto import mock_aws
 
-from shared import data_processing as dp, io_ops
+from shared import config, data_processing as dp, io_ops
 from validate import core as validate
 
 BS = "data/id=S1/workflow=basespace/run=BSRUN/file=S1_R1.fastq.gz/timestamp=100/S1_R1.fastq.gz"
@@ -15,7 +15,6 @@ BS = "data/id=S1/workflow=basespace/run=BSRUN/file=S1_R1.fastq.gz/timestamp=100/
 def test_gather_references_stored_reads_instead_of_copying():
     from prod2res.gather import lambda_function as lf
     lf.S3 = boto3.client("s3", region_name="us-west-2")
-    lf.DEST_BUCKET = "res-bucket"
     for b in ("prod-bucket", "res-bucket"):
         lf.S3.create_bucket(Bucket=b, CreateBucketConfiguration={"LocationConstraint": "us-west-2"})
     lf.S3.put_object(Bucket="res-bucket", Key=BS, Body=b"r1")
@@ -24,7 +23,8 @@ def test_gather_references_stored_reads_instead_of_copying():
                 {"sample": "S2", "fastq_1": "s3://prod-bucket/runs/P1/reads/S2_R1.fastq.gz", "fastq_2": ""}]
     scheme = {"workflow": "phoenix", "reportable_files": []}
 
-    rows, jobs = lf.classify_keys({}, manifest, scheme, "P1", "prod-bucket")
+    with config.override_env(DEST_BUCKET="res-bucket"):
+        rows, jobs = lf.classify_keys({}, manifest, scheme, "P1", "prod-bucket")
 
     by_id = {r["id"]: r for r in rows}
     assert by_id["S1"]["current"] == by_id["S1"]["origin"] == f"s3://res-bucket/{BS}"

@@ -63,7 +63,7 @@ import pandas as pd
 import pyarrow as pa
 from deltalake import DeltaTable
 
-from shared import notify, schemas
+from shared import config, notify, schemas
 from shared.data_processing import FILES_TABLE_MERGE_KEYS, RESULTS_TABLE_MERGE_KEYS
 
 DATA_PREFIX = "data"
@@ -394,7 +394,7 @@ def run(bucket, workflow_alt=None, skip_data=False, data_listing=None, schemes_d
         notify_email=False, tables_root=None):
     base = base_uri(bucket)
     troot = base_uri(tables_root) if tables_root else base
-    schemes_dir = Path(schemes_dir or os.environ.get("SCHEMES_DIR", "schemes"))
+    schemes_dir = Path(schemes_dir or config.env("SCHEMES_DIR", "schemes"))
     schemes_ = load_schemes(schemes_dir)
 
     mdt, meta = read_delta(f"{troot}/{FILES_PREFIX}", workflow_alt)
@@ -441,7 +441,7 @@ def run(bucket, workflow_alt=None, skip_data=False, data_listing=None, schemes_d
 
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--bucket", default=os.environ.get("DEST_BUCKET"),
+    ap.add_argument("--bucket", default=config.env("DEST_BUCKET"),
                     help="results bucket name, s3:// URI or local directory (default: $DEST_BUCKET)")
     ap.add_argument("--workflow-alt", help="limit to one workflow_alt")
     ap.add_argument("--data-listing", help="S3 Inventory CSV or key list instead of listing data/")

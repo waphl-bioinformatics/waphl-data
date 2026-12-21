@@ -89,7 +89,8 @@ def build_new(base: str, workflow_alts=None) -> pd.DataFrame:
     from interim_gba import lambda_function as gba
     if not hasattr(gba, "build_from_tables"):
         raise SystemExit("src/interim_gba is the older version: apply the legacy-format interim GBA patch.")
-    alts = workflow_alts or gba.WORKFLOW_ALT_VALUES
+    from shared import config
+    alts = workflow_alts or config.settings().interim_gba.workflows
     if not hasattr(gba, "RESULTS_COLUMNS"):
         raise SystemExit("src/interim_gba is an older version: apply the results-table interim GBA patch.")
     new, trace = gba.build_from_tables(f"{base}/{gba.RESULTS_PREFIX}", alts, return_trace=True)

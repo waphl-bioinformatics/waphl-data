@@ -1,28 +1,21 @@
-import os
-import boto3
+from shared import config
+from shared.aws_ops import log_print
 
-from shared.aws_ops import log_print, parse_uri
-
-GOOGLE_CLOUD_CREDENTIALS = os.environ.get('GOOGLE_CLOUD_CREDENTIALS')
 
 def set_google_credentials():
+    """Google credentials for the Terra API and GCS, rebuilt from the secret.
+
+    See shared.config.use_google_credentials: the credentials JSON comes from
+    the secret named by GOOGLE_CREDENTIALS_SECRET (or GOOGLE_CREDENTIALS_FILE
+    locally) and is never stored in S3.
+    """
     try:
-        session = boto3.session.Session()
-        s3 = session.client("s3")
-        bucket, key = parse_uri(GOOGLE_CLOUD_CREDENTIALS)
-        gcred_local = '/tmp/application_default_credentials.json'
-        
-        log_print(f"GOOGLE_CLOUD_CREDENTIALS: {GOOGLE_CLOUD_CREDENTIALS}")
-        log_print(f"Bucket: {bucket}, Key: {key}")
-        log_print(f"Downloading to: {gcred_local}")
-        log_print(f"CWD: {os.getcwd()}")
-        
-        if os.path.exists(gcred_local):
-            os.remove(gcred_local)
-        
-        s3.download_file(bucket, key, gcred_local)
-        os.environ['GOOGLE_APPLICATION_CREDENTIALS'] = gcred_local
-        log_print("Google Cloud credentials configured successfully.")
+        path = config.use_google_credentials()
     except Exception as e:
         log_print(f"ERROR: Failed to set Google credentials: {e}")
         raise
+    if path:
+        log_print("Google Cloud credentials configured from the credentials secret.")
+    else:
+        log_print("No Google credentials secret configured; using application default credentials.")
+    return path

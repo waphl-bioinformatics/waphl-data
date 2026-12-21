@@ -67,7 +67,7 @@ with st.sidebar:
         if not valid_user(user):
             user = ""
 
-    env_prod, env_res = os.environ.get("PROD_BUCKET", ""), os.environ.get("RES_BUCKET", "")
+    env_prod, env_res = utils.default("prod_bucket", "PROD_BUCKET"), utils.default("res_bucket", "RES_BUCKET")
     with st.expander("Advanced settings", expanded=not (env_prod and env_res)):
         prod_bucket = st.text_input("Production Bucket", value=env_prod, key="cfg_prod")
         res_bucket = st.text_input("Results Bucket", value=env_res, key="cfg_res")

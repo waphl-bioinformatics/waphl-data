@@ -139,7 +139,7 @@ flowchart TD
 ```mermaid
 flowchart TD
     BS[("BaseSpace<br/>(one or more environments)")]
-    SEC[/"Secrets Manager<br/>BaseSpace tokens"/]
+    SEC[/"Secrets Manager<br/>&lt;stack&gt;/basespace"/]
     DST[("Dest Bucket")]
 
     subgraph BS2RES["BaseSpace &rarr; AWS Workflow (bs2res)"]
@@ -192,16 +192,90 @@ flowchart TD
 
 **Setup**
 
-1. Create a Secrets Manager secret with the BaseSpace environments (one access token each):
+1. Create ECR repositories `bs2res-gather` and `bs2res-cp`.
+2. Set `ENABLE_BASESPACE=true` in `stacks/update-stack.sh` and run it. The stack creates an empty
+   `<stack>/basespace` secret.
+3. Put the BaseSpace environments in it (one access token each), then check:
+   ```bash
+   PYTHONPATH=src python helpers/waphl_config.py put-secret basespace basespace.json
+   PYTHONPATH=src python helpers/waphl_config.py status
+   ```
+   where `basespace.json` is
    ```json
    {"environments": [
      {"name": "main", "api_server": "https://api.basespace.illumina.com", "access_token": "…"},
      {"name": "euc1", "api_server": "https://api.euc1.sh.basespace.illumina.com", "access_token": "…"}
    ]}
    ```
-2. Create ECR repositories `bs2res-gather` and `bs2res-cp`.
-3. Set `BASESPACE_SECRET_ARN` in `stacks/update-stack.sh` and run it. With the parameter blank, no BaseSpace
-   resources are created.
+   Delete the file afterwards.
 
 To re-sync specific runs regardless of the cache, invoke `bs2res-gather` with
 `{"runs": [{"env": "main", "run_id": "123456789"}], "force": true}`.
+
+## Secrets and configuration
+
+Nothing sensitive is passed in environment variables or stored in S3. The stack creates three places for
+values, empty, and keeps them if the stack is ever deleted:
+
+| What | Where | Holds |
+|---|---|---|
+| Settings | SSM parameter `/<stack>/config` | JSON: Terra project and workspaces, BaseSpace and GBA options. Anything left out uses the default in `src/shared/config.py`. |
+| Google credentials | Secret `<stack>/google-credentials` | The credentials JSON for Terra.bio and GCS (service-account key or authorized-user credentials). |
+| BaseSpace tokens | Secret `<stack>/basespace` | Created only with `EnableBaseSpace=true`. |
+
+The stack also publishes `/<stack>/stack` (buckets, queues, job definitions, secret ARNs) so the dashboard and
+helpers only need `WAPHL_STACK=<stack name>`. Lambdas and Batch jobs still get stack resource names
+(`DEST_BUCKET`, `JOB_QUEUE`, …) and per-job inputs (`BS_RUN_ID`, `TERRA_SUBMISSIONID`, …) as environment
+variables: those are names and job parameters, not secrets. Each function's role can read only the secret and
+parameter it uses.
+
+**How credentials are used:** Terra jobs read the Google secret when they start. GCS clients get the credentials
+in memory. The Terra API library only reads a file, so for it the JSON is written to a temporary file only that
+process can read, which is deleted when the process exits. Lambdas cache settings and secrets for 15 minutes,
+so an edited setting or a rotated credential takes effect without a redeploy.
+
+**Changing settings or credentials** (`helpers/waphl_config.py`; values are checked before writing, and secret
+values are never printed):
+
+```bash
+export WAPHL_STACK=waphl-prod2res
+PYTHONPATH=src python helpers/waphl_config.py status                   # what's set
+PYTHONPATH=src python helpers/waphl_config.py show                     # settings in effect, defaults included
+PYTHONPATH=src python helpers/waphl_config.py set terra.project=my-proj terra.workspaces=ws1,ws2
+PYTHONPATH=src python helpers/waphl_config.py unset bs2res.lookback_days
+PYTHONPATH=src python helpers/waphl_config.py put-secret google key.json
+```
+
+Settings keys: `terra.project`, `terra.workspaces`, `terra.max_new_runs`, `terra.exclude_workflow_patterns`;
+`bs2res.lookback_days`, `bs2res.max_new_runs`, `bs2res.run_statuses`, `bs2res.dataset_types`, `bs2res.reads`,
+`bs2res.max_workers`, `bs2res.count_reads`, `bs2res.part_size_mb`; `interim_gba.workflows`,
+`interim_gba.output_key`.
+
+**Moving from the old setup** (Google key file in S3, Terra project/workspaces as stack parameters):
+
+1. Deploy the stack with this version. Until step 2 the Terra gather Lambda finds no workspaces and does nothing.
+2. Copy the S3 key file and Terra settings into the new secret and config, then delete the S3 file:
+   ```bash
+   PYTHONPATH=src python helpers/waphl_config.py migrate --terra-project <project> --terra-workspaces ws1,ws2
+   PYTHONPATH=src python helpers/waphl_config.py migrate --terra-project <project> --terra-workspaces ws1,ws2 \
+       --apply --delete-s3-credentials
+   ```
+   If the results bucket is versioned, delete the old versions of
+   `assets/google-cloud/application_default_credentials.json` too.
+3. Redeploy the dashboard (`dashboard/build-rsconnect.sh`). It now needs only `WAPHL_STACK`, and its AWS key
+   needs `ssm:GetParameter` on `/<stack>/stack` and `/<stack>/config`.
+
+**Interim GBA export (temporary):** it writes to `interim_gba.output_key` (default `tables/gba.csv`). To test it
+without touching the real file, point it at a test file first, then turn its schedule on with
+`INTERIM_GBA_SCHEDULE_STATE=ENABLED` in `stacks/update-stack.sh`:
+
+```bash
+PYTHONPATH=src python helpers/waphl_config.py set interim_gba.output_key=tables/gba.test.csv
+aws lambda invoke --function-name interim-gba /tmp/out.json      # one run now, without waiting for the schedule
+```
+
+When it's ready, `unset interim_gba.output_key` to write `tables/gba.csv` again.
+
+**Local runs and tests:** `WAPHL_CONFIG_FILE` (a settings JSON file), `GOOGLE_CREDENTIALS_FILE` (a key file) and
+`BASESPACE_ENVIRONMENTS` (JSON) replace the parameter and secrets. The old variable names (`TERRA_PROJECT`,
+`TERRA_WORKSPACES`, `LOOKBACK_DAYS`, …) still override single settings.

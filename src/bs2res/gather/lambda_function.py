@@ -2,12 +2,12 @@
 BaseSpace -> results bucket: find runs to transfer and submit copy jobs.
 
 Runs on a schedule (EventBridge). For each configured BaseSpace environment:
-1. List runs created in the last LOOKBACK_DAYS with a finished status.
+1. List runs created in the last bs2res.lookback_days (a setting) with a finished status.
 2. Find each run's newest FASTQ generation (app session) and fingerprint it:
    generation + dataset IDs + sample sheet checksum.
 3. Compare with the BaseSpace cache table (tables/cache/basespace/). A
    fingerprint not seen before -- a new run, or a requeue of an old one -- is
-   queued; at most MAX_NEW_RUNS copy jobs are submitted per invocation and the
+   queued; at most bs2res.max_new_runs copy jobs are submitted per invocation and the
    rest wait in the cache as 'queue' for the next one.
 
 A manual event re-syncs specific runs, ignoring the cache:
@@ -25,14 +25,11 @@ import boto3
 import pandas as pd
 
 from bs2res import basespace as bs
-from shared import data_processing, io_ops
+from shared import config, data_processing, io_ops
 from shared.aws_ops import log_print
 
-DEST_BUCKET = os.environ.get("DEST_BUCKET")
-JOB_QUEUE = os.environ.get("JOB_QUEUE")
-JOB_DEFINITION = os.environ.get("JOB_DEFINITION")
-LOOKBACK_DAYS = int(os.environ.get("LOOKBACK_DAYS", "30"))
-MAX_NEW_RUNS = int(os.environ.get("MAX_NEW_RUNS", "3"))
+# Wiring (DEST_BUCKET, JOB_QUEUE, JOB_DEFINITION) comes from config.env();
+# lookback and the per-invocation job limit are settings (bs2res.*).
 
 CACHE_PREFIX = io_ops.BASESPACE_CACHE_PREFIX
 CACHE_KEYS = data_processing.BASESPACE_CACHE_TABLE_KEYS
@@ -53,7 +50,7 @@ def batch():
 
 
 def cache_uri() -> str:
-    return f"s3://{DEST_BUCKET}/{CACHE_PREFIX}"
+    return f"s3://{config.env('DEST_BUCKET', required=True)}/{CACHE_PREFIX}"
 
 
 def job_name(env: str, run_id: str, fp: str) -> str:
@@ -88,7 +85,7 @@ def in_flight_job_names() -> Optional[set]:
     try:
         pag = batch().get_paginator("list_jobs")
         for status in IN_FLIGHT_STATUSES:
-            for page in pag.paginate(jobQueue=JOB_QUEUE, jobStatus=status):
+            for page in pag.paginate(jobQueue=config.env("JOB_QUEUE", required=True), jobStatus=status):
                 names.update(j["jobName"] for j in page.get("jobSummaryList", []))
     except Exception as e:
         log_print(f"WARNING: could not list in-flight Batch jobs: {e}")
@@ -104,13 +101,13 @@ def submit_job(entry: Dict[str, Any]) -> bool:
         "BS_GENERATION": entry["generation"],
         "BS_GENERATION_TIME": entry["generation_time"],
         "BS_FINGERPRINT": entry["fingerprint"],
-        "DEST_BUCKET": DEST_BUCKET,
+        "DEST_BUCKET": config.env("DEST_BUCKET", required=True),
     }
     try:
         batch().submit_job(
             jobName=job_name(entry["env"], entry["run_id"], entry["fingerprint"]),
-            jobQueue=JOB_QUEUE,
-            jobDefinition=JOB_DEFINITION,
+            jobQueue=config.env("JOB_QUEUE", required=True),
+            jobDefinition=config.env("JOB_DEFINITION", required=True),
             containerOverrides={"environment": [{"name": k, "value": str(v)} for k, v in env_vars.items()]},
         )
         log_print(f"Submitted copy job: {entry['env']} run {entry['run']} ({entry['run_id']}) gen {entry['generation']}")
@@ -152,8 +149,10 @@ def describe_run(client: bs.BaseSpace, run: Dict[str, Any]) -> Optional[Dict[str
 
 
 def plan(candidates: List[Dict[str, Any]], cache: pd.DataFrame, in_flight: Optional[set],
-         force: bool = False, max_new: int = MAX_NEW_RUNS):
+         force: bool = False, max_new: Optional[int] = None):
     """Decide what to submit. Returns (to_submit, cache_rows)."""
+    if max_new is None:
+        max_new = config.settings().bs2res.max_new_runs
     status_by_fp = dict(zip(cache.get("fingerprint", []), cache.get("transfer_status", [])))
     to_submit, rows = [], []
     for c in candidates:
@@ -183,7 +182,7 @@ def process_environment(env: Dict[str, str], only_runs: Optional[List[str]] = No
     if only_runs:
         runs = [client.get_run(r) for r in only_runs]
     else:
-        since = int(time.time()) - LOOKBACK_DAYS * 86400
+        since = int(time.time()) - config.settings().bs2res.lookback_days * 86400
         runs = client.list_runs(since=since)
     log_print(f"  {len(runs)} run(s) to check")
 

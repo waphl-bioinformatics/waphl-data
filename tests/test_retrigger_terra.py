@@ -136,7 +136,7 @@ class FakeBatch(rt.Batch):
                 live.add(name)
         return live
 
-    def submit(self, row, bucket, google_credentials=None):
+    def submit(self, row, bucket):
         assert row["run_entity"] in {"RUN_A", "Run_B"} and bucket == "bkt"
         self.events.append(("submit", row["job_name"], sum(j["left"] > 0 for j in self.jobs.values())))
         self.jobs[row["job_name"]] = {"id": f"id-{len(self.jobs)}", "left": self.polls}
