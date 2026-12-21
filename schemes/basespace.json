@@ -1,0 +1,7 @@
+{
+  "scheme": "basespace",
+  "workflow": "basespace",
+  "inspect": false,
+  "description": "Raw reads synced from BaseSpace by bs2res (lanes merged per biosample). Tracked for samplesheet building; not reviewed on Inspect Results.",
+  "reportable_files": []
+}

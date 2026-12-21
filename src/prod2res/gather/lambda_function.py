@@ -185,6 +185,11 @@ def _dest_key(sample: Optional[str], workflow: str, run: str, key_bn: str, ts: i
         f"file={key_bn}/timestamp={ts}/{key_bn}"
     )
 
+def is_stored_read(bucket: str, key: str) -> bool:
+    """True when a manifest read already lives under the results bucket's data/."""
+    return bool(DEST_BUCKET) and bucket == DEST_BUCKET and key.startswith(f"{RAW_PREFIX}/")
+
+
 def head_timestamp(bucket: str, key: str) -> int:
     """LastModified epoch for an object; fail if the object is missing."""
     try:
@@ -237,6 +242,26 @@ def classify_keys(
     for sample, src_bucket, key in manifest_reads:
         key_bn = os.path.basename(key)
         ts = head_timestamp(src_bucket, key)
+
+        # Reads already stored in the results bucket (e.g. synced from
+        # BaseSpace by bs2res, the samplesheet builder's paths) are not copied
+        # again: the row points at the stored object. origin == current marks
+        # such a reference row (see validate M3/M4).
+        if is_stored_read(src_bucket, key):
+            stored = f"s3://{src_bucket}/{key}"
+            meta_rows.append({
+                "id": sample,
+                "workflow": workflow,
+                "run": run,
+                "file": key_bn,
+                "timestamp": ts,
+                "reportable": True,
+                "type": "raw_reads",
+                "origin": stored,
+                "current": stored,
+            })
+            continue
+
         dest_key = _dest_key(sample, workflow, run, key_bn, ts)
 
         meta_rows.append({

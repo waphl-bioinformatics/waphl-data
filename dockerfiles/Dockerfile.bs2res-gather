@@ -1,0 +1,11 @@
+# =============================================================================
+# Dockerfile.bs2res-gather — BaseSpace gather AWS Lambda function
+# Build: docker build -f Dockerfile.bs2res-gather -t bs2res-gather .
+# =============================================================================
+
+FROM waphl-data-lambda:latest
+
+# -----------------------------------------------------------------------------
+# Point to the handler inside the installed package.
+# -----------------------------------------------------------------------------
+CMD ["bs2res.gather.lambda_function.handler"]

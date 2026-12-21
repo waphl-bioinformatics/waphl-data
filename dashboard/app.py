@@ -91,6 +91,7 @@ if all(k in st.session_state for k in ("user", "prod_bucket", "res_bucket")):
         st.Page("workflows/landing.py", title="Home", icon="🏠"),
         st.Page("workflows/inspect.py", title="Inspect Results", icon="📋"),
         st.Page("workflows/metrics.py", title="Results Metrics", icon="📊"),
+        st.Page("workflows/samplesheet.py", title="Build Samplesheet", icon="🧾"),
         st.Page("workflows/transfer.py", title="Transfer Data", icon="🚚"),
         st.Page("workflows/editor.py", title="Table Editor", icon="✏️"),
     ])
