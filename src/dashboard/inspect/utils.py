@@ -69,8 +69,22 @@ def read_summary(uri: str) -> pd.DataFrame:
 
 
 @st.cache_data(ttl=600, show_spinner="Loading workflows...")
+def not_inspected_workflows(scheme_dir: Path = Path("./schemes")) -> set[str]:
+    """Workflows whose scheme sets "inspect": false (e.g. basespace raw reads)."""
+    out = set()
+    for schema_file in Path(scheme_dir).glob("*.json"):
+        try:
+            data = json.loads(schema_file.read_text())
+        except (OSError, ValueError):
+            continue
+        if data.get("inspect") is False and data.get("workflow"):
+            out.add(data["workflow"])
+    return out
+
+
 def get_workflows(source_uri: str) -> list[str]:
-    return io_ops.delta_partition_values(source_uri, "workflow_alt")
+    hidden = not_inspected_workflows()
+    return [w for w in io_ops.delta_partition_values(source_uri, "workflow_alt") if w not in hidden]
 
 
 def extract_scheme_info():

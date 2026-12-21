@@ -30,6 +30,10 @@ RAW_PREFIX         = "data"
 FILES_PREFIX       = "tables/metadata/"
 RESULTS_PREFIX     = "tables/results/"
 TERRA_CACHE_PREFIX = "tables/cache/terra/"
+BASESPACE_CACHE_PREFIX = "tables/cache/basespace/"
+SAMPLESHEET_PREFIX = "tables/samplesheet/"
+LAUNCHES_PREFIX    = "tables/launches/"
+EXCLUSIONS_PREFIX  = "tables/exclusions/"
 
 
 # --------------

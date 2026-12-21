@@ -65,6 +65,41 @@ Parameters:
     Description: URI path to JSON file containing Google Cloud Storage credentials for the Terra.bio account in DestBucket
 
   #========================================================#
+  #                 BASESPACE TO AWS WORKFLOW              #
+  #========================================================#
+  BaseSpaceGatherFunction:
+    Type: String
+    Default: bs2res-gather
+    Description: Lambda function that finds BaseSpace runs (new or requeued) to transfer
+  BaseSpaceGatherFunctionImageTag:
+    Type: String
+    Default: latest
+    Description: ECR Image tag to use for the BaseSpace gather function
+  BaseSpaceCopyBatch:
+    Type: String
+    Default: bs2res-cp
+    Description: Batch job that merges BaseSpace FASTQ lanes into the results bucket
+  BaseSpaceCopyBatchImageTag:
+    Type: String
+    Default: latest
+    Description: ECR Image tag to use for the BaseSpace copy job
+  BaseSpaceSecretArn:
+    Type: String
+    Default: ""
+    Description: >-
+      ARN of a Secrets Manager secret listing the BaseSpace environments as JSON:
+      {"environments": [{"name": "...", "api_server": "https://api....", "access_token": "..."}]}.
+      Leave blank to skip the BaseSpace workflow.
+  BaseSpaceScheduleExpression:
+    Type: String
+    Default: rate(1 hour)
+    Description: How often BaseSpace is checked for new or requeued runs
+  BaseSpaceLookbackDays:
+    Type: Number
+    Default: 30
+    Description: Runs created within this many days are checked (requeues of older runs are not picked up)
+
+  #========================================================#
   #           NOTIFICATIONS AND VALIDATION                 #
   #========================================================#
   TransferNotificationEmail:
@@ -102,6 +137,7 @@ Parameters:
 Conditions:
   HasTransferEmail: !Not [!Equals [!Ref TransferNotificationEmail, ""]]
   HasValidationEmail: !Not [!Equals [!Ref ValidationNotificationEmail, ""]]
+  HasBaseSpace: !Not [!Equals [!Ref BaseSpaceSecretArn, ""]]
 
 Resources:
 
@@ -594,11 +630,10 @@ Resources:
         detail:
           status:
             - FAILED
-          jobQueue:
-            - !Ref TerraCopyBatchQueue
-          jobName:
-            - anything-but:
-                prefix: waphl-validation
+          # Only Terra copy jobs: validation and BaseSpace copy jobs share
+          # this queue and have their own failure rules.
+          jobDefinition:
+            - prefix: !Sub "arn:aws:batch:${AWS::Region}:${AWS::AccountId}:job-definition/${TerraCopyBatch}:"
       Targets:
         - Arn: !Ref TransferNotificationsTopic
           Id: TerraCopyJobFailedTopic
@@ -608,6 +643,209 @@ Resources:
               id: $.detail.jobId
               reason: $.detail.statusReason
             InputTemplate: !Sub '"Terra copy Batch job <name> (<id>) FAILED: <reason>. Logs: /aws/batch/${TerraCopyBatch}"'
+
+  #========================================================#
+  #                 BASESPACE TO AWS WORKFLOW              #
+  #========================================================#
+  # Gather (Lambda, scheduled) fingerprints each run's newest FASTQ generation
+  # and submits one copy job per new/requeued generation to the Terra Batch
+  # queue. The copy job streams lane files into merged FASTQs (no local disk).
+  BaseSpaceCopyBatchRole:
+    Type: AWS::IAM::Role
+    Condition: HasBaseSpace
+    Properties:
+      RoleName: !Sub "${BaseSpaceCopyBatch}_role"
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ecs-tasks.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: BaseSpaceCopyBatchAccess
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - s3:ListBucket
+                  - s3:ListBucketMultipartUploads
+                Resource: !Sub "arn:aws:s3:::${DestBucket}"
+              - Effect: Allow
+                Action:
+                  - s3:GetObject
+                  - s3:PutObject
+                  - s3:DeleteObject
+                  - s3:AbortMultipartUpload
+                  - s3:ListMultipartUploadParts
+                Resource: !Sub "arn:aws:s3:::${DestBucket}/*"
+              - Effect: Allow
+                Action:
+                  - secretsmanager:GetSecretValue
+                Resource: !Ref BaseSpaceSecretArn
+              - Effect: Allow
+                Action:
+                  - sns:Publish
+                Resource: !Ref TransferNotificationsTopic
+
+  BaseSpaceCopyLogGroup:
+    Type: AWS::Logs::LogGroup
+    Condition: HasBaseSpace
+    Properties:
+      LogGroupName: !Sub "/aws/batch/${BaseSpaceCopyBatch}"
+      RetentionInDays: 14
+
+  BaseSpaceCopyBatchJob:
+    Type: AWS::Batch::JobDefinition
+    Condition: HasBaseSpace
+    Properties:
+      JobDefinitionName: !Ref BaseSpaceCopyBatch
+      Type: container
+      PlatformCapabilities: [FARGATE]
+      RetryStrategy:
+        Attempts: 2            # Fargate Spot can reclaim a task mid-run
+      Timeout:
+        AttemptDurationSeconds: 43200
+      ContainerProperties:
+        Image: !Sub "${AWS::AccountId}.dkr.ecr.${AWS::Region}.amazonaws.com/${BaseSpaceCopyBatch}:${BaseSpaceCopyBatchImageTag}"
+        ResourceRequirements:
+          - Type: VCPU
+            Value: "2"
+          - Type: MEMORY
+            Value: "4096"
+        Environment:
+          - Name: DEST_BUCKET
+            Value: !Ref DestBucket
+          - Name: BASESPACE_SECRET_ARN
+            Value: !Ref BaseSpaceSecretArn
+          - Name: NOTIFY_TOPIC_ARN
+            Value: !Ref TransferNotificationsTopic
+        JobRoleArn: !GetAtt BaseSpaceCopyBatchRole.Arn
+        ExecutionRoleArn: !GetAtt TerraCopyBatchExecutionRole.Arn
+        LogConfiguration:
+          LogDriver: awslogs
+          Options:
+            awslogs-group: !Ref BaseSpaceCopyLogGroup
+            awslogs-region: !Ref AWS::Region
+            awslogs-stream-prefix: basespace-copy
+        NetworkConfiguration:
+          AssignPublicIp: ENABLED
+
+  BaseSpaceGatherFunctionRole:
+    Type: AWS::IAM::Role
+    Condition: HasBaseSpace
+    Properties:
+      RoleName: !Ref BaseSpaceGatherFunction
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: !Ref BaseSpaceGatherFunction
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - logs:CreateLogGroup
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: "arn:aws:logs:*:*:*"
+              - Effect: Allow
+                Action:
+                  - batch:SubmitJob
+                Resource:
+                  - !Sub "arn:aws:batch:${AWS::Region}:${AWS::AccountId}:job-definition/${BaseSpaceCopyBatch}:*"
+                  - !Sub "arn:aws:batch:${AWS::Region}:${AWS::AccountId}:job-queue/${TerraCopyBatch}_queue"
+              - Effect: Allow
+                Action:
+                  - batch:ListJobs
+                Resource: "*"
+              - Effect: Allow
+                Action:
+                  - secretsmanager:GetSecretValue
+                Resource: !Ref BaseSpaceSecretArn
+              - Effect: Allow
+                Action:
+                  - s3:ListBucket
+                Resource: !Sub "arn:aws:s3:::${DestBucket}"
+              # BaseSpace cache table (tables/cache/basespace/)
+              - Effect: Allow
+                Action:
+                  - s3:GetObject
+                  - s3:PutObject
+                  - s3:DeleteObject
+                Resource: !Sub "arn:aws:s3:::${DestBucket}/*"
+
+  BaseSpaceGatherFunctionLambda:
+    Type: AWS::Lambda::Function
+    Condition: HasBaseSpace
+    Properties:
+      FunctionName: !Ref BaseSpaceGatherFunction
+      PackageType: Image
+      Role: !GetAtt BaseSpaceGatherFunctionRole.Arn
+      Code:
+        ImageUri: !Sub "${AWS::AccountId}.dkr.ecr.${AWS::Region}.amazonaws.com/${BaseSpaceGatherFunction}:${BaseSpaceGatherFunctionImageTag}"
+      MemorySize: 1280
+      Timeout: 900
+      Environment:
+        Variables:
+          DEST_BUCKET: !Ref DestBucket
+          JOB_DEFINITION: !Ref BaseSpaceCopyBatchJob
+          JOB_QUEUE: !Ref TerraCopyBatchQueue
+          BASESPACE_SECRET_ARN: !Ref BaseSpaceSecretArn
+          LOOKBACK_DAYS: !Ref BaseSpaceLookbackDays
+
+  BaseSpaceGatherCronRule:
+    Type: AWS::Events::Rule
+    Condition: HasBaseSpace
+    Properties:
+      Name: !Sub "${BaseSpaceGatherFunction}_cron"
+      Description: Checks BaseSpace for new or requeued runs
+      ScheduleExpression: !Ref BaseSpaceScheduleExpression
+      State: ENABLED
+      Targets:
+        - Arn: !GetAtt BaseSpaceGatherFunctionLambda.Arn
+          Id: BaseSpaceGatherLambdaTarget
+
+  BaseSpaceGatherInvokePermission:
+    Type: AWS::Lambda::Permission
+    Condition: HasBaseSpace
+    Properties:
+      FunctionName: !Ref BaseSpaceGatherFunctionLambda
+      Action: lambda:InvokeFunction
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt BaseSpaceGatherCronRule.Arn
+
+  BaseSpaceCopyJobFailedRule:
+    Type: AWS::Events::Rule
+    Condition: HasBaseSpace
+    Properties:
+      Name: !Sub "${BaseSpaceCopyBatch}_failed"
+      Description: Email when a BaseSpace copy Batch job fails
+      EventPattern:
+        source:
+          - aws.batch
+        detail-type:
+          - Batch Job State Change
+        detail:
+          status:
+            - FAILED
+          jobName:
+            - prefix: bs2res_
+      Targets:
+        - Arn: !Ref TransferNotificationsTopic
+          Id: BaseSpaceCopyJobFailedTopic
+          InputTransformer:
+            InputPathsMap:
+              name: $.detail.jobName
+              id: $.detail.jobId
+              reason: $.detail.statusReason
+            InputTemplate: !Sub '"BaseSpace copy Batch job <name> (<id>) FAILED: <reason>. Logs: /aws/batch/${BaseSpaceCopyBatch}"'
 
   #========================================================#
   #           SCHEDULED RESULTS-BUCKET VALIDATION          #

@@ -2,7 +2,7 @@
 
 set -e
 
-STACK_VERSION=1.0.9
+STACK_VERSION=1.1.0
 PROD_BUCKET=
 RES_BUCKET=
 AWS_ECR=
@@ -12,6 +12,8 @@ TERRA_WORKSPACES=
 TERRA_PROJECT=
 TRANSFER_NOTIFICATION_EMAIL=
 VALIDATION_NOTIFICATION_EMAIL=
+# ARN of the Secrets Manager secret listing BaseSpace environments (blank = BaseSpace workflow off)
+BASESPACE_SECRET_ARN=
 
 
 cat <<EOF > parameters-prod2res.json
@@ -71,6 +73,18 @@ cat <<EOF > parameters-prod2res.json
   {
     "ParameterKey": "InterimGbaFunctionImageTag",
     "ParameterValue": "${STACK_VERSION}"
+  },
+  {
+    "ParameterKey": "BaseSpaceSecretArn",
+    "ParameterValue": "${BASESPACE_SECRET_ARN}"
+  },
+  {
+    "ParameterKey": "BaseSpaceGatherFunctionImageTag",
+    "ParameterValue": "${STACK_VERSION}"
+  },
+  {
+    "ParameterKey": "BaseSpaceCopyBatchImageTag",
+    "ParameterValue": "${STACK_VERSION}"
   }
 ]
 EOF
@@ -126,6 +140,26 @@ docker buildx build \
     -f dockerfiles/Dockerfile.prod2res-terra-cp .
 docker push ${AWS_ECR}/prod2res-terra-cp:${STACK_VERSION}
 docker push ${AWS_ECR}/prod2res-terra-cp:latest
+
+# ----- BS2Res-Gather -----
+docker buildx build \
+    --platform linux/amd64 \
+    --provenance=false --sbom=false \
+    -t ${AWS_ECR}/bs2res-gather:${STACK_VERSION} \
+    -t ${AWS_ECR}/bs2res-gather:latest \
+    -f dockerfiles/Dockerfile.bs2res-gather .
+docker push ${AWS_ECR}/bs2res-gather:${STACK_VERSION}
+docker push ${AWS_ECR}/bs2res-gather:latest
+
+# ----- BS2Res-Cp -----
+docker buildx build \
+    --platform linux/amd64 \
+    --provenance=false --sbom=false \
+    -t ${AWS_ECR}/bs2res-cp:${STACK_VERSION} \
+    -t ${AWS_ECR}/bs2res-cp:latest \
+    -f dockerfiles/Dockerfile.bs2res-cp .
+docker push ${AWS_ECR}/bs2res-cp:${STACK_VERSION}
+docker push ${AWS_ECR}/bs2res-cp:latest
 
 # ----- Interim-Gba (TEMPORARY) -----
 # TEMPORARY: stop-gap CSV exporter; remove once the permanent

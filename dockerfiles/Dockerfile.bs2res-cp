@@ -1,0 +1,13 @@
+# =============================================================================
+# Dockerfile.bs2res-cp — BaseSpace copy AWS Batch job (lane merge + metadata)
+# Build: docker build -f Dockerfile.bs2res-cp -t bs2res-cp .
+# =============================================================================
+
+FROM waphl-data:latest
+
+# -----------------------------------------------------------------------------
+# Specify which script to execute
+# -----------------------------------------------------------------------------
+USER appuser
+WORKDIR /app
+CMD ["python", "-m", "bs2res.cp.core"]
