@@ -43,6 +43,10 @@ RUN_LEVEL_FILES = ("RunInfo.xml", "RunParameters.xml")
 SAMPLESHEET_PREFIX = "samplesheet"
 UNDETERMINED = "undetermined"
 APPSESSION_DONE = {"", "complete", "completed", "succeeded"}
+# A dataset holds up its generation only when its upload status says it's
+# still being written or failed; any other value (Complete, Completed, ...) is done.
+DATASET_NOT_DONE = {"pending", "queued", "running", "uploading", "inprogress", "in progress", "in_progress",
+                    "aborted", "failed", "error", "timedout", "timed out"}
 RETRY_STATUS = {429, 500, 502, 503, 504}
 
 
@@ -124,6 +128,15 @@ def appsession_of(ds: Dict[str, Any]) -> Dict[str, Any]:
     return a if isinstance(a, dict) else {"Id": str(a)}
 
 
+def dataset_status(ds: Dict[str, Any]) -> str:
+    """A dataset's upload status as BaseSpace reports it ("" if absent)."""
+    return str(ds.get("UploadStatus") or ds.get("Status") or "").strip()
+
+
+def dataset_done(ds: Dict[str, Any]) -> bool:
+    return dataset_status(ds).lower() not in DATASET_NOT_DONE
+
+
 def latest_generation(datasets: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
     """Newest FASTQ generation among a run's datasets.
 
@@ -148,7 +161,7 @@ def latest_generation(datasets: List[Dict[str, Any]]) -> Optional[Dict[str, Any]
 
     gid, items = max(groups.items(), key=lambda kv: (gtime(kv[1]), kv[0]))
     status = str(appsession_of(items[0]).get("ExecutionStatus") or "").lower()
-    upload_ok = all(str(d.get("UploadStatus") or "complete").lower() == "complete" for d in items)
+    upload_ok = all(dataset_done(d) for d in items)
     return {
         "generation": gid,
         "datasets": sorted(items, key=lambda d: str(d.get("Id"))),

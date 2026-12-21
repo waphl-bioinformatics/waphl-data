@@ -185,6 +185,10 @@ def cmd_inspect(client, run_id: str) -> int:
         print("   no usable generation (only Undetermined or deleted datasets)")
         return 1
     print(f"   newest: {latest['generation']} (complete: {latest['complete']}, timestamp {latest['time']})")
+    statuses = {}
+    for d in latest["datasets"]:
+        statuses[bs.dataset_status(d) or "(none)"] = statuses.get(bs.dataset_status(d) or "(none)", 0) + 1
+    print("   dataset upload statuses: " + ", ".join(f"{k} x{v}" for k, v in sorted(statuses.items())))
     if not latest["complete"]:
         problems += 1
         print("   NOTE: gather waits until this generation is complete (app session status / UploadStatus)")

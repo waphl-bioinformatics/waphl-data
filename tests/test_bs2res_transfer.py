@@ -170,3 +170,14 @@ def test_read_count_mismatch_is_not_recorded(s3, monkeypatch):
     assert written["sheet"] == []                                    # no sample sheet on this run
     keys = [o["Key"] for o in s3.list_objects_v2(Bucket="res", Prefix="data/id=WA0000002/").get("Contents", [])]
     assert keys == []                                                # failed sample's merged files removed
+
+
+@pytest.mark.parametrize("upload_status, done", [
+    ("Complete", True), ("Completed", True), ("complete", True), (None, True),
+    ("Uploading", False), ("Pending", False), ("Aborted", False), ("Failed", False),
+])
+def test_generation_complete_accepts_finished_upload_statuses(upload_status, done):
+    d = ds(1, "A", "g1", status="Complete")
+    if upload_status is not None:
+        d["UploadStatus"] = upload_status
+    assert bs.latest_generation([d])["complete"] is done
