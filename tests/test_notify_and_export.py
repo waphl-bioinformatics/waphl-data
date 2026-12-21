@@ -38,12 +38,14 @@ def test_gba_export_reads_phoenix_and_theiaprok(tmp_path):
     os.environ.setdefault("RES_BUCKET", "res-bucket")
     from deltalake import write_deltalake
     from interim_gba import lambda_function as gba
-    assert gba.WORKFLOW_ALT_VALUES == ["phoenix", "theiaprok"]   # default without the env setting
+    from shared import config
+    workflows = config.build_settings({}, environ={}).interim_gba.workflows
+    assert workflows == ["phoenix", "theiaprok"]                  # default without a setting
     rows = pd.DataFrame({"id": ["a", "b", "c", "d"], "run": ["R1"] * 4,
                          "workflow_alt": ["phoenix", "theiaprok", "vaper", "phoenix"]})
     for name, parts in (("partitioned", ["workflow_alt"]), ("flat", None)):
         uri = str(tmp_path / name)
         write_deltalake(uri, rows, partition_by=parts)
-        out = gba.read_table(uri, gba.WORKFLOW_ALT_VALUES)
+        out = gba.read_table(uri, workflows)
         assert sorted(out["id"]) == ["a", "b", "d"], name
         assert sorted(gba.read_table(uri, "theiaprok")["id"]) == ["b"]

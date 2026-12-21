@@ -54,7 +54,7 @@ write the results bucket's data/; s3:RestoreObject on the source bucket for
   PYTHONPATH=src python helpers/recopy_missing.py --bucket <res-bucket> --apply --restore
   PYTHONPATH=src python helpers/recopy_missing.py --bucket <res-bucket> --apply     # minutes later: uses the manifest
   PYTHONPATH=src python helpers/recopy_missing.py --bucket <res-bucket> --apply \\
-      --gcs-credentials s3://<res-bucket>/assets/google-cloud/application_default_credentials.json
+      --gcs-credentials <local key file or secret name>   # default: the stack's credentials secret
 
 Writes a per-file report (default ./recopy_report.csv; rows that exist are
 left out unless --report-all). Exit code 1 if anything is still missing.
@@ -112,15 +112,16 @@ def head_s3(bucket, key):
 
 class GCS:
     def __init__(self, credentials: str | None, project: str | None):
-        if credentials:
-            if credentials.startswith("s3://"):
-                _, b, k = split_uri(credentials)
-                local = os.path.join(tempfile.mkdtemp(), "gcs.json")
-                s3().download_file(b, k, local)
-                credentials = local
-            os.environ["GOOGLE_APPLICATION_CREDENTIALS"] = credentials
+        # A local key file or a secret name/ARN; else the stack's credentials
+        # secret; else application default credentials.
+        from shared import config
+        info = config.google_credentials_info(source=credentials)
+        creds = None
+        if info is not None:
+            import google.auth
+            creds, _ = google.auth.load_credentials_from_dict(info)
         from google.cloud import storage  # only needed for gs:// origins
-        self.client = storage.Client(project=project)
+        self.client = storage.Client(project=project, credentials=creds)
 
     def blob(self, uri):
         _, bucket, key = split_uri(uri)
@@ -207,7 +208,7 @@ def recopy(row, dest_bucket, gcs, apply, skip_changed, restore=None, dest_class=
                 s3().copy({"Bucket": sb, "Key": sk}, dest_bucket, dest_key, Config=COPY_CONFIG, ExtraArgs=extra)
         elif origin.startswith("gs://"):
             if gcs is None:
-                rec.update(status="failed", error="gs:// origin: pass --gcs-credentials (or set GOOGLE_APPLICATION_CREDENTIALS)")
+                rec.update(status="failed", error="gs:// origin: Google credentials unavailable (stack secret, --gcs-credentials, or gcloud login)")
                 return rec
             blob = gcs.blob(origin)
             if blob is None:
@@ -270,7 +271,8 @@ def main(argv=None) -> int:
     ap.add_argument("--manifest", help="pending-files manifest (default s3://<bucket>/reports/recopy/pending.csv)")
     ap.add_argument("--rescan", action="store_true", help="ignore the pending manifest and scan the whole table")
     ap.add_argument("--dest-storage-class", help="storage class for re-copied objects (default STANDARD)")
-    ap.add_argument("--gcs-credentials", help="Google credentials JSON (local path or s3://) for gs:// origins")
+    ap.add_argument("--gcs-credentials", help="Google credentials for gs:// origins: a local JSON key or a secret "
+                                              "name/ARN (default: the stack's credentials secret)")
     ap.add_argument("--gcs-project", help="Google Cloud project for gs:// origins")
     ap.add_argument("--workers", type=int, default=16)
     ap.add_argument("--report", default="recopy_report.csv")

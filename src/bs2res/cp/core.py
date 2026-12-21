@@ -30,14 +30,11 @@ import pandas as pd
 
 from bs2res import basespace as bs
 from bs2res import fastq, samplesheet
-from shared import data_processing, io_ops, notify
+from shared import config, data_processing, io_ops, notify
 from shared.aws_ops import log_print
 
 WORKFLOW = "basespace"
-MAX_WORKERS = int(os.environ.get("MAX_WORKERS", "4"))
-COUNT_READS = os.environ.get("COUNT_READS", "true").lower() not in ("0", "false", "no")
-PART_SIZE = int(os.environ.get("PART_SIZE_MB", "64")) * 1024 * 1024
-READS = tuple(r.strip().upper() for r in os.environ.get("BS_READS", "R1,R2").split(",") if r.strip())
+# max_workers, count_reads, part_size_mb and reads are settings (bs2res.*).
 
 RAW_PREFIX = io_ops.RAW_PREFIX
 
@@ -141,12 +138,13 @@ def merge_sample(client, s3, bucket, run, ts, sample_id, by_read) -> Dict[str, A
         expected = sum(int(f["size"]) for f in files if f.get("size") is not None)
         entry = {"name": name, "key": key, "lanes": [f["lane"] for f in files],
                  "sources": [f["name"] for f in files], "expected_bytes": expected}
+        opts = config.settings().bs2res
         existing = s3_size(s3, bucket, key)
-        if existing is not None and existing == expected and not COUNT_READS:
+        if existing is not None and existing == expected and not opts.count_reads:
             entry.update(bytes=existing, reads=None, skipped=True)
         else:
             res = fastq.stream_merge_to_s3(s3, bucket, key, files, lambda f: client.open_stream(f["file"]),
-                                           part_size=PART_SIZE, count_reads=COUNT_READS)
+                                           part_size=opts.part_size_mb * 1024 * 1024, count_reads=opts.count_reads)
             entry.update(res, skipped=False)
             if res["bytes"] != expected:
                 out.update(ok=False, error=f"{name}: {res['bytes']} bytes written, {expected} expected")
@@ -166,7 +164,7 @@ def collect_fastqs(client, datasets) -> Dict[str, Dict[str, List[Dict[str, Any]]
         for f in client.dataset_files(ds["Id"]):
             files.append({"name": f.get("Name"), "size": f.get("Size"), "sample": sample,
                           "dataset_id": ds.get("Id"), "file": f})
-    return fastq.group_files(files, reads=READS)
+    return fastq.group_files(files, reads=[r.upper() for r in config.settings().bs2res.reads])
 
 
 # ---------------------------------------------------------------------------
@@ -199,7 +197,7 @@ def run_transfer(client, s3, bucket: str, run_id: str, generation: Optional[str]
     log_print(f"Merging lanes for {len(groups)} sample(s)")
 
     results = []
-    with ThreadPoolExecutor(max_workers=MAX_WORKERS) as pool:
+    with ThreadPoolExecutor(max_workers=config.settings().bs2res.max_workers) as pool:
         futs = {pool.submit(merge_sample, client, s3, bucket, run, ts, ids[name], by_read): name
                 for name, by_read in groups.items()}
         for fut in as_completed(futs):
@@ -302,7 +300,7 @@ def notify_result(env: str, run_id: str, result: Dict[str, Any]) -> None:
 
 
 def main() -> int:
-    bucket = os.environ.get("DEST_BUCKET")
+    bucket = config.env("DEST_BUCKET")
     env_name, run_id = os.environ.get("BS_ENV"), os.environ.get("BS_RUN_ID")
     if not (bucket and env_name and run_id):
         log_print("DEST_BUCKET, BS_ENV and BS_RUN_ID are required")

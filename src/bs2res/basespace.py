@@ -2,9 +2,9 @@
 Minimal BaseSpace Sequence Hub API client for bs2res.
 
 Each BaseSpace environment (main, an enterprise domain, a regional instance)
-has its own API server and access token. They are read from one Secrets
-Manager secret (BASESPACE_SECRET_ARN), or from BASESPACE_ENVIRONMENTS for local
-runs, as JSON:
+has its own API server and access token. They are read from the BaseSpace
+secret the stack creates (BASESPACE_SECRET_ARN), or from BASESPACE_ENVIRONMENTS
+for local runs, as JSON (see shared.config):
 
     {"environments": [
         {"name": "main", "api_server": "https://api.basespace.illumina.com",
@@ -28,7 +28,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import os
 import re
 import time
 from datetime import datetime, timezone
@@ -37,8 +36,8 @@ from urllib.parse import urljoin, urlparse
 
 import requests
 
-FASTQ_DATASET_TYPES = os.environ.get("BASESPACE_DATASET_TYPES", "illumina.fastq.v1.8")
-RUN_STATUSES = tuple(s.strip() for s in os.environ.get("BASESPACE_RUN_STATUSES", "Complete").split(",") if s.strip())
+from shared import config
+
 RUN_FILE_EXTENSIONS = ".csv,.xml"
 RUN_LEVEL_FILES = ("RunInfo.xml", "RunParameters.xml")
 SAMPLESHEET_PREFIX = "samplesheet"
@@ -50,26 +49,21 @@ RETRY_STATUS = {429, 500, 502, 503, 504}
 # ---------------------------------------------------------------------------
 # Configuration
 # ---------------------------------------------------------------------------
-def load_environments(secret_arn: Optional[str] = None) -> List[Dict[str, str]]:
-    """Environment list from BASESPACE_ENVIRONMENTS (JSON) or the secret."""
-    raw = os.environ.get("BASESPACE_ENVIRONMENTS")
-    if not raw:
-        secret_arn = secret_arn or os.environ.get("BASESPACE_SECRET_ARN")
-        if not secret_arn:
-            raise RuntimeError("Set BASESPACE_SECRET_ARN (or BASESPACE_ENVIRONMENTS for local runs)")
-        import boto3
-        raw = boto3.client("secretsmanager").get_secret_value(SecretId=secret_arn)["SecretString"]
-    data = json.loads(raw)
+def load_environments(refresh: bool = False) -> List[Dict[str, str]]:
+    """Environment list from the BaseSpace secret (or BASESPACE_ENVIRONMENTS locally)."""
+    data = config.basespace_environments(refresh)
     envs = data.get("environments", data) if isinstance(data, dict) else data
+    if not isinstance(envs, list) or not envs:
+        raise config.ConfigError("The BaseSpace secret must hold {\"environments\": [...]} with at least one entry")
     out = []
     for e in envs:
         name, server, token = e.get("name"), e.get("api_server"), e.get("access_token")
         if not (name and server and token):
-            raise RuntimeError(f"BaseSpace environment entry needs name, api_server and access_token: {sorted(e)}")
+            raise config.ConfigError(f"BaseSpace environment entry needs name, api_server and access_token: {sorted(e)}")
         out.append({"name": str(name), "api_server": str(server).rstrip("/") + "/", "access_token": str(token)})
     names = [e["name"] for e in out]
     if len(set(names)) != len(names):
-        raise RuntimeError(f"Duplicate BaseSpace environment names: {names}")
+        raise config.ConfigError(f"Duplicate BaseSpace environment names: {names}")
     return out
 
 
@@ -77,7 +71,7 @@ def get_environment(name: str, envs: Optional[List[Dict[str, str]]] = None) -> D
     for e in envs or load_environments():
         if e["name"] == name:
             return e
-    raise RuntimeError(f"BaseSpace environment {name!r} is not configured")
+    raise config.ConfigError(f"BaseSpace environment {name!r} is not configured")
 
 
 # ---------------------------------------------------------------------------
@@ -246,8 +240,10 @@ class BaseSpace:
                 return
 
     # ----- runs -----
-    def list_runs(self, since: int = 0, statuses: Tuple[str, ...] = RUN_STATUSES) -> List[Dict[str, Any]]:
+    def list_runs(self, since: int = 0, statuses: Optional[Tuple[str, ...]] = None) -> List[Dict[str, Any]]:
         """Runs created at or after `since` (epoch), newest first."""
+        if statuses is None:
+            statuses = tuple(config.settings().bs2res.run_statuses)
         out = []
         params = {"SortBy": "DateCreated", "SortDir": "Desc"}
         for run in self.paged_v1("v1pre3/users/current/runs", params, limit=200):
@@ -266,7 +262,9 @@ class BaseSpace:
             "recursive": "false", "extensions": extensions, "filehrefcontentresolution": "true"}))
 
     # ----- datasets -----
-    def fastq_datasets(self, run_id: str, dataset_types: str = FASTQ_DATASET_TYPES) -> List[Dict[str, Any]]:
+    def fastq_datasets(self, run_id: str, dataset_types: Optional[str] = None) -> List[Dict[str, Any]]:
+        if dataset_types is None:
+            dataset_types = config.settings().bs2res.dataset_types
         params = {"inputruns": run_id, "include": "Properties"}
         if dataset_types:
             params["datasettypes"] = dataset_types

@@ -73,12 +73,10 @@ rsconnect \
     -E AWS_ACCESS_KEY_ID="$AWS_ACCESS_KEY_ID" \
     -E AWS_SECRET_ACCESS_KEY="$AWS_SECRET_ACCESS_KEY" \
     -E AWS_DEFAULT_REGION="${AWS_DEFAULT_REGION}" \
-    -E PROD_BUCKET="${PROD_BUCKET}" \
-    -E RES_BUCKET="${RES_BUCKET}" \
-    -E P2R_QUEUE_URL="${P2R_QUEUE_URL}" \
-    -E TERRA_PROJECT="${TERRA_PROJECT}" \
-    -E GOOGLE_CLOUD_CREDENTIALS="${GOOGLE_CLOUD_CREDENTIALS}" \
-    -E P2RT_JOB_QUEUE="${P2RT_JOB_QUEUE}" \
-    -E P2RT_JOB_DEFINITION="${P2RT_JOB_DEFINITION}" \
-    -E TERRA_WORKSPACES="${TERRA_WORKSPACES}" \
+    -E WAPHL_STACK="${WAPHL_STACK:-waphl-prod2res}" \
     dashboard-build/
+# Buckets, queues, job definitions and Terra settings come from the stack's
+# /<stack>/stack and /<stack>/config parameters (the AWS key above needs
+# ssm:GetParameter on them). The old PROD_BUCKET, RES_BUCKET, P2R_QUEUE_URL,
+# P2RT_JOB_QUEUE, P2RT_JOB_DEFINITION, TERRA_PROJECT and TERRA_WORKSPACES
+# variables still work as fallbacks if set on the content in Posit Connect.

@@ -14,6 +14,7 @@ from typing import Iterable, Mapping, Optional
 
 import boto3
 
+from shared import config
 from shared.aws_ops import log_print
 
 SUBJECT_PREFIX = "[waphl-data]"
@@ -22,7 +23,7 @@ _MAX_MESSAGE = 250_000      # SNS limit is 256 KB
 
 
 def publish(subject: str, body: str, topic_env: str = "NOTIFY_TOPIC_ARN") -> bool:
-    topic_arn = os.environ.get(topic_env)
+    topic_arn = config.env(topic_env)
     subject = f"{SUBJECT_PREFIX} {subject}".replace("\n", " ")
     if len(subject) > _MAX_SUBJECT:
         subject = subject[: _MAX_SUBJECT - 1] + "…"
