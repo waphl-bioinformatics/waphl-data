@@ -5,6 +5,7 @@ Show and change waphl-data settings and credentials (the stack creates them).
     /<stack>/config              settings (SSM parameter, JSON)
     <stack>/google-credentials   Google credentials JSON (Secrets Manager)
     <stack>/basespace            BaseSpace environments JSON (Secrets Manager)
+    <stack>/seqera               Seqera Platform access token JSON (Secrets Manager)
 
 Usage (repo root, AWS credentials allowed to read/write those):
   PYTHONPATH=src python helpers/waphl_config.py show
@@ -12,6 +13,7 @@ Usage (repo root, AWS credentials allowed to read/write those):
   PYTHONPATH=src python helpers/waphl_config.py unset bs2res.lookback_days
   PYTHONPATH=src python helpers/waphl_config.py put-secret google key.json
   PYTHONPATH=src python helpers/waphl_config.py put-secret basespace basespace.json
+  PYTHONPATH=src python helpers/waphl_config.py put-secret seqera seqera.json     # {"access_token": "..."}
   PYTHONPATH=src python helpers/waphl_config.py status
 
 One-time move from the old setup (Google key file in S3, Terra settings as
@@ -43,7 +45,8 @@ OLD_GOOGLE_KEY = "assets/google-cloud/application_default_credentials.json"
 
 def names(stack: str) -> dict:
     return {"config": f"/{stack}/config", "stack": f"/{stack}/stack",
-            "google": f"{stack}/google-credentials", "basespace": f"{stack}/basespace"}
+            "google": f"{stack}/google-credentials", "basespace": f"{stack}/basespace",
+            "seqera": f"{stack}/seqera"}
 
 
 def read_config(ssm, name: str) -> dict:
@@ -92,6 +95,8 @@ def secret_state(sm, secret_id: str) -> str:
         return "EMPTY"
     if isinstance(data, dict) and "type" in data:
         return f"set ({data['type']})"
+    if isinstance(data, dict) and "access_token" in data:
+        return "set (access token)"
     if isinstance(data, dict) and "environments" in data:
         return f"set ({len(data['environments'])} environment(s): {', '.join(e.get('name', '?') for e in data['environments'])})"
     return "set"
@@ -109,6 +114,12 @@ def check_basespace(data) -> dict:
     finally:
         os.environ.pop(config.BASESPACE_LOCAL_ENV, None)
     return data
+
+
+def check_seqera(data) -> dict:
+    if not isinstance(data, dict) or not str(data.get("access_token") or "").strip():
+        raise config.ConfigError('The Seqera secret must be {"access_token": "..."}')
+    return {"access_token": str(data["access_token"]).strip()}
 
 
 def load_json_source(src: str, s3) -> dict:
@@ -131,7 +142,7 @@ def main(argv=None) -> int:
     p = sub.add_parser("unset", help="remove settings (back to defaults): section.key ...")
     p.add_argument("keys", nargs="+")
     p = sub.add_parser("put-secret", help="store credentials from a JSON file (or s3:// for the old Google file)")
-    p.add_argument("which", choices=["google", "basespace"])
+    p.add_argument("which", choices=["google", "basespace", "seqera"])
     p.add_argument("source")
     p = sub.add_parser("migrate", help="move the S3 Google key file and Terra settings into the stack's secret/config")
     p.add_argument("--google-credentials", help="old key file (default: s3://<res bucket>/" + OLD_GOOGLE_KEY + ")")
@@ -159,7 +170,7 @@ def main(argv=None) -> int:
             print(f"{n['config']}: missing (deploy the stack first)")
         except config.ConfigError as e:
             print(f"{n['config']}: INVALID: {e}")
-        for k in ("google", "basespace"):
+        for k in ("google", "basespace", "seqera"):
             print(f"{n[k]}: {secret_state(sm, n[k])}")
         return 0
 
@@ -182,7 +193,8 @@ def main(argv=None) -> int:
 
     if a.cmd == "put-secret":
         data = load_json_source(a.source, s3)
-        data = check_google(data) if a.which == "google" else check_basespace(data)
+        check = {"google": check_google, "basespace": check_basespace, "seqera": check_seqera}[a.which]
+        data = check(data)
         sm.put_secret_value(SecretId=n[a.which], SecretString=json.dumps(data))
         print(f"Stored {a.which} credentials in {n[a.which]} ({secret_state(sm, n[a.which])})")
         return 0

@@ -191,7 +191,7 @@ def test_helper_set_unset_put_secret_and_migrate(aws, tmp_path, capsys):
     s3.put_object(Bucket="res", Key=wc.OLD_GOOGLE_KEY, Body=json.dumps(GOOGLE_USER).encode())
     ssm.put_parameter(Name="/stk/config", Value="{}", Type="String")
     ssm.put_parameter(Name="/stk/stack", Value=json.dumps({"res_bucket": "res"}), Type="String")
-    for name in ("stk/google-credentials", "stk/basespace"):
+    for name in ("stk/google-credentials", "stk/basespace", "stk/seqera"):
         sm.create_secret(Name=name, SecretString="{}")
     run = lambda *a: wc.main(["--stack", "stk", *a])  # noqa: E731
 
@@ -218,10 +218,18 @@ def test_helper_set_unset_put_secret_and_migrate(aws, tmp_path, capsys):
     doc = json.loads(ssm.get_parameter(Name="/stk/config")["Parameter"]["Value"])
     assert doc["terra"] == {"workspaces": "a,b", "project": "proj"}
 
+    tok = tmp_path / "seqera.json"
+    tok.write_text(json.dumps({"access_token": "SEQTOKEN"}))
+    assert run("put-secret", "seqera", str(tok)) == 0
+    tok.write_text(json.dumps({"token": "x"}))
+    with pytest.raises(config.ConfigError, match="access_token"):
+        run("put-secret", "seqera", str(tok))
+
     capsys.readouterr()
     run("status")
     out = capsys.readouterr().out
     assert "set (authorized_user)" in out and "1 environment(s): main" in out
+    assert "set (access token)" in out
     assert "rtok" not in out and "TOKEN" not in out                      # secret values never printed
 
 
@@ -233,7 +241,7 @@ def test_stack_creates_retained_empty_secrets_and_drops_old_parameters():
     for gone in ("GoogleCloudCredentials", "TerraWorkspaces", "TerraProject", "BaseSpaceSecretArn",
                  "GOOGLE_CLOUD_CREDENTIALS", "TERRA_WORKSPACES", "LOOKBACK_DAYS"):
         assert gone not in text, gone
-    for res in ("GoogleCredentialsSecret:", "BaseSpaceSecret:", "ConfigParameter:"):
+    for res in ("GoogleCredentialsSecret:", "BaseSpaceSecret:", "SeqeraSecret:", "ConfigParameter:"):
         block = text.split(f"  {res}", 1)[1].split("\n\n", 1)[0]
         assert "DeletionPolicy: Retain" in block and "UpdateReplacePolicy: Retain" in block, res
         assert ('SecretString: "{}"' in block) or ('Value: "{}"' in block), res
@@ -273,3 +281,15 @@ def test_interim_gba_writes_to_configured_test_file(monkeypatch, tmp_path):
         gba.handler({}, None)
     assert written["bucket"] == "res" and written["key"] == "tables/gba.test.csv"
     assert written["uri"] == "s3://res/tables/results/" or written["uri"].startswith("s3://res/")
+
+
+def test_seqera_token_sources(aws, monkeypatch):
+    _, sm = aws
+    arn = sm.create_secret(Name="stk/seqera", SecretString="{}")["ARN"]
+    monkeypatch.setenv(config.SEQERA_SECRET_ENV, arn)
+    with pytest.raises(config.ConfigError, match="is empty"):
+        config.seqera_token()
+    sm.put_secret_value(SecretId=arn, SecretString=json.dumps({"access_token": "abc"}))
+    assert config.seqera_token(refresh=True) == "abc"
+    monkeypatch.setenv(config.SEQERA_TOKEN_ENV, "local")
+    assert config.seqera_token() == "local"

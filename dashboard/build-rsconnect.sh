@@ -8,6 +8,7 @@ cp -r waphl-data/src/ waphl-data/dashboard/. dashboard-build/
 # Workflow schemes: the inspect and transfer pages read ./schemes relative to
 # the app directory (the Docker image copies them to /app/schemes the same way).
 cp -r waphl-data/schemes dashboard-build/schemes
+cp -r waphl-data/configs dashboard-build/configs
 cat waphl-data/pyproject.toml \
   | grep -Ev 'firecloud|google' \
   | sed 's/requires = \["setuptools[^"]*"\]/requires = ["setuptools"]/' \
@@ -77,6 +78,8 @@ rsconnect \
     dashboard-build/
 # Buckets, queues, job definitions and Terra settings come from the stack's
 # /<stack>/stack and /<stack>/config parameters (the AWS key above needs
-# ssm:GetParameter on them). The old PROD_BUCKET, RES_BUCKET, P2R_QUEUE_URL,
+# ssm:GetParameter on them). Launching on Seqera also needs
+# secretsmanager:GetSecretValue on <stack>/seqera and s3:PutObject/ListBucket
+# on the production bucket's workflow/ prefix. The old PROD_BUCKET, RES_BUCKET, P2R_QUEUE_URL,
 # P2RT_JOB_QUEUE, P2RT_JOB_DEFINITION, TERRA_PROJECT and TERRA_WORKSPACES
 # variables still work as fallbacks if set on the content in Posit Connect.

@@ -164,6 +164,17 @@ Resources:
       Description: 'BaseSpace environments and access tokens: {"environments": [{"name", "api_server", "access_token"}]}'
       SecretString: "{}"
 
+  # Seqera Platform access token for launching workflows from the Run Queue:
+  # {"access_token": "..."}. Read by the dashboard only.
+  SeqeraSecret:
+    Type: AWS::SecretsManager::Secret
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      Name: !Sub "${AWS::StackName}/seqera"
+      Description: 'Seqera Platform access token: {"access_token": "..."}'
+      SecretString: "{}"
+
   # Settings people tune (Terra workspaces, BaseSpace lookback, ...). Anything
   # not set uses the default in src/shared/config.py.
   ConfigParameter:
@@ -190,6 +201,7 @@ Resources:
            "p2r_queue_url": "${GatherQueue}",
            "p2rt_job_queue": "${TerraCopyBatchQueue}", "p2rt_job_definition": "${TerraCopyBatchJob}",
            "google_secret": "${GoogleCredentialsSecret}", "basespace_secret": "${BaseSpaceSecretRef}",
+           "seqera_secret": "${SeqeraSecret}",
            "config_parameter": "/${AWS::StackName}/config"}
         - BaseSpaceSecretRef: !If [HasBaseSpace, !Ref BaseSpaceSecret, ""]
 

@@ -54,6 +54,8 @@ GOOGLE_SECRET_ENV = "GOOGLE_CREDENTIALS_SECRET"
 GOOGLE_FILE_ENV = "GOOGLE_CREDENTIALS_FILE"
 BASESPACE_SECRET_ENV = "BASESPACE_SECRET_ARN"
 BASESPACE_LOCAL_ENV = "BASESPACE_ENVIRONMENTS"
+SEQERA_SECRET_ENV = "SEQERA_SECRET_ARN"
+SEQERA_TOKEN_ENV = "TOWER_ACCESS_TOKEN"            # Seqera's own name for the token (local runs)
 CACHE_SECONDS_ENV = "WAPHL_CONFIG_CACHE_SECONDS"
 
 GOOGLE_CREDENTIAL_TYPES = {"service_account", "authorized_user", "external_account", "impersonated_service_account"}
@@ -97,10 +99,17 @@ class GbaSettings:
 
 
 @dataclass
+class SeqeraSettings:
+    api_url: str = "https://api.cloud.seqera.io"
+    workspace_id: str = ""
+
+
+@dataclass
 class Settings:
     terra: TerraSettings = field(default_factory=TerraSettings)
     bs2res: BaseSpaceSettings = field(default_factory=BaseSpaceSettings)
     interim_gba: GbaSettings = field(default_factory=GbaSettings)
+    seqera: SeqeraSettings = field(default_factory=SeqeraSettings)
 
     def to_dict(self) -> Dict[str, Any]:
         return dataclasses.asdict(self)
@@ -348,6 +357,21 @@ def basespace_environments(refresh: bool = False) -> Any:
     if _is_empty(value):
         raise ConfigError(f"Secret {secret_id} is empty: put the BaseSpace environments JSON in it (see README)")
     return value
+
+
+def seqera_token(refresh: bool = False) -> str:
+    """The Seqera Platform access token: TOWER_ACCESS_TOKEN locally, else the secret."""
+    token = os.environ.get(SEQERA_TOKEN_ENV)
+    if token:
+        return token
+    secret_id = _secret_id(SEQERA_SECRET_ENV, "seqera_secret")
+    if not secret_id:
+        raise ConfigError(f"Set {SEQERA_SECRET_ENV} (or {SEQERA_TOKEN_ENV} for local runs)")
+    value = get_secret(secret_id, refresh)
+    token = value.get("access_token") if isinstance(value, dict) else value
+    if _is_empty(token):
+        raise ConfigError(f"Secret {secret_id} is empty: put {{\"access_token\": \"...\"}} in it (see README)")
+    return str(token)
 
 
 def check_google_credentials(info: Any, source: str) -> Dict[str, Any]:

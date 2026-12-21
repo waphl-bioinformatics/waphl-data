@@ -75,13 +75,13 @@ BASESPACE_CACHE_TABLE_KEYS_MUTABLE = ["transfer_status"]
 BASESPACE_CACHE_TABLE_MERGE_KEYS = ["env", "run_id", "fingerprint"]
 BASESPACE_CACHE_TABLE_PARTITIONS = ["env"]
 
-# ----- Sample sheet / launches / exclusions (types in shared/schemas.py) -----
+# ----- Sample sheet / launches / queue (types in shared/schemas.py) -----
 SAMPLESHEET_TABLE_MERGE_KEYS = ["env", "run_id", "generation", "id"]
 SAMPLESHEET_TABLE_PARTITIONS = ["env"]
 LAUNCH_TABLE_MERGE_KEYS = ["launch_id", "id", "run", "timestamp"]
 LAUNCH_TABLE_PARTITIONS = ["workflow"]
-EXCLUSION_TABLE_MERGE_KEYS = ["id_alt", "run", "workflow"]
-EXCLUSION_TABLE_PARTITIONS = None
+QUEUE_TABLE_MERGE_KEYS = ["id", "run", "timestamp"]
+QUEUE_TABLE_PARTITIONS = None
 
 
 # ==========

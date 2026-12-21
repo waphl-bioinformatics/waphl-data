@@ -149,9 +149,9 @@ flowchart TD
         BCACHE[("tables/cache/basespace<br/>one row per FASTQ generation")]
     end
 
-    subgraph DASH["Build Samplesheet page (Streamlit)"]
-        READY["Ready / Already run / Excluded"]
-        SHEET["Create samplesheet<br/>(sample, fastq_1, fastq_2)"]
+    subgraph DASH["Run Queue page (Streamlit)"]
+        READY["In queue / Not in queue"]
+        SHEET["Launch on Seqera<br/>manifest.csv in the run folder"]
     end
 
     BCRON --> BGATHER
@@ -165,7 +165,9 @@ flowchart TD
     BJOB -- "status" --> BCACHE
     DST -.-> READY
     READY --> SHEET
-    SHEET -- "tables/launches, tables/exclusions" --> DST
+    SHEET -- "tables/launches, tables/queue" --> DST
+    SHEET -- "workflow/&lt;workflow&gt;/runs/&lt;run&gt;/manifest.csv" --> PRODB[("Prod Bucket")]
+    SHEET -. "POST /workflow/launch" .-> SEQ[["Seqera Platform"]]
 ```
 
 **What it does**
@@ -182,10 +184,16 @@ flowchart TD
   overwrites the previous one.
 - BaseSpace read sets are `workflow=basespace`, `type=raw_reads`, `reportable=false`: tracked, not reviewed.
   `schemes/basespace.json` sets `"inspect": false`, which hides them from Inspect Results.
-- **Build Samplesheet** lists read sets per workflow as *Ready to run*, *Already run* (results exist, or a
-  samplesheet was built and results haven't come back) or *Excluded* (temporarily or until lifted, for one run
-  or every run, one workflow or all). Creating a samplesheet writes `sample,fastq_1,fastq_2` with the
-  results-bucket paths and records the launch.
+- **Run Queue** (dashboard) holds the read sets waiting to be run, in one shared queue. New read sets join it
+  automatically (a requeued run's new generation too); launching takes samples out; anyone can take samples out
+  or put samples or whole BaseSpace runs back. "Workflows already run on this sample" lists the `workflow_alt`
+  values recorded for the sample ID in the metadata and results tables. State is in `tables/queue/` and
+  `tables/launches/`.
+- **Launching** a selection writes `manifest.csv` (`sample,fastq_1,fastq_2` with the results-bucket read paths)
+  to `s3://<prod bucket>/workflow/<workflow>/runs/<run>/` and starts the pipeline on Seqera Platform with that
+  folder as `--outdir`, so prod2res collects the results as for any production run. How each workflow is
+  launched (a Seqera Launchpad pipeline, or a repository + compute environment) and its default Nextflow config
+  live in `configs/<workflow>/` (see `configs/README.md`). "Write manifest only" skips Seqera.
 - **Raw reads aren't stored twice.** When a run's `manifest.csv` names reads already under the results
   bucket's `data/`, `prod2res-gather` doesn't copy them; it writes a *reference row* (`origin == current`)
   pointing at the stored object. `validate` accepts reference rows (M3/M4/R2).
@@ -208,6 +216,12 @@ flowchart TD
    ]}
    ```
    Delete the file afterwards.
+
+**Seqera launches** need, once: the access token
+(`helpers/waphl_config.py put-secret seqera seqera.json` with `{"access_token": "..."}`), the workspace
+(`helpers/waphl_config.py set seqera.workspace_id=<id>`), and a `configs/<workflow>/launch.json` per workflow,
+then a dashboard redeploy. The dashboard's AWS key needs `secretsmanager:GetSecretValue` on `<stack>/seqera` and
+`s3:ListBucket`/`s3:PutObject`/`s3:DeleteObject` on the production bucket's `workflow/` prefix.
 
 **Testing or debugging locally:** `helpers/bs2res_local.py` runs the same code on your machine against the real
 BaseSpace API, writing nothing to AWS. `inspect` shows every step for one run (FASTQ generations, files per sample
@@ -233,6 +247,7 @@ values, empty, and keeps them if the stack is ever deleted:
 | Settings | SSM parameter `/<stack>/config` | JSON: Terra project and workspaces, BaseSpace and GBA options. Anything left out uses the default in `src/shared/config.py`. |
 | Google credentials | Secret `<stack>/google-credentials` | The credentials JSON for Terra.bio and GCS (service-account key or authorized-user credentials). |
 | BaseSpace tokens | Secret `<stack>/basespace` | Created only with `EnableBaseSpace=true`. |
+| Seqera token | Secret `<stack>/seqera` | `{"access_token": "..."}` for launching from the Run Queue. |
 
 The stack also publishes `/<stack>/stack` (buckets, queues, job definitions, secret ARNs) so the dashboard and
 helpers only need `WAPHL_STACK=<stack name>`. Lambdas and Batch jobs still get stack resource names
@@ -260,7 +275,7 @@ PYTHONPATH=src python helpers/waphl_config.py put-secret google key.json
 Settings keys: `terra.project`, `terra.workspaces`, `terra.max_new_runs`, `terra.exclude_workflow_patterns`;
 `bs2res.lookback_days`, `bs2res.max_new_runs`, `bs2res.run_statuses`, `bs2res.dataset_types`, `bs2res.reads`,
 `bs2res.max_workers`, `bs2res.count_reads`, `bs2res.part_size_mb`; `interim_gba.workflows`,
-`interim_gba.output_key`.
+`interim_gba.output_key`; `seqera.workspace_id`, `seqera.api_url`.
 
 **Moving from the old setup** (Google key file in S3, Terra project/workspaces as stack parameters):
 

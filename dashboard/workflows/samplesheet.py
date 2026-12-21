@@ -3,11 +3,11 @@ import streamlit as st
 import shared.ui
 from dashboard.samplesheet import ui
 
-st.title("Build Samplesheet")
+st.title("Run Queue")
 shared.ui.module_overview(
-    "Raw reads synced from BaseSpace by <b>bs2res</b> (lanes merged per biosample). Pick a workflow to see which "
-    "samples are <b>ready to run</b>, rerun samples that were already analyzed, or exclude samples for a while or "
-    "until lifted. Creating a samplesheet records the samples as launched; the reads stay where they are and "
-    "aren't copied again when results come back."
+    "Raw reads synced from BaseSpace by <b>bs2res</b> (lanes merged per biosample). New samples join the "
+    "<b>queue</b> automatically. Select samples to <b>launch a workflow on Seqera</b>: the manifest is written to "
+    "the production run folder and results land there as usual. Launched samples leave the queue; put samples or "
+    "whole runs back to run them again."
 )
 ui.main()

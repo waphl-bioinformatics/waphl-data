@@ -1,0 +1,10 @@
+{
+  "pipeline": "https://github.com/CDCgov/phoenix",
+  "revision": "v2.1.1",
+  "compute_env_id": "REPLACE_WITH_COMPUTE_ENV_ID",
+  "work_dir": "s3://REPLACE_WITH_WORK_BUCKET/work",
+  "profiles": [],
+  "params": {},
+  "input_param": "input",
+  "outdir_param": "outdir"
+}

@@ -159,41 +159,41 @@ SAMPLESHEET_FIELDS: List[Field] = [
 ]
 
 # ---------------------------------------------------------------------------
-# Launches table (dashboard samplesheet builder): one row per sample per
-# samplesheet built. `fastq_*` are results-bucket paths.
+# Launches table (dashboard): one row per sample per launch (or manifest
+# written without launching). `fastq_*` are results-bucket paths.
 # ---------------------------------------------------------------------------
 LAUNCH_FIELDS: List[Field] = [
     Field("launch_id", STRING, nullable=False),
-    Field("workflow", STRING, nullable=False),       # pipeline the samplesheet is for (workflow_alt)
+    Field("workflow", STRING, nullable=False),       # pipeline launched (workflow_alt)
+    Field("workflow_run", STRING, nullable=False),   # production run: <prod>/workflow/<workflow>/runs/<workflow_run>/
     Field("id", STRING, nullable=False),
     Field("id_alt", STRING, nullable=False, default=""),
     Field("run", STRING, nullable=False),            # BaseSpace run the reads came from
     Field("timestamp", INT64, nullable=False),       # read set generation
     Field("fastq_1", STRING, nullable=False),
     Field("fastq_2", STRING),
+    Field("manifest", STRING, nullable=False),       # s3:// path of the run's manifest.csv
+    Field("seqera_workflow_id", STRING),             # null when only the manifest was written
     Field("launched_by", STRING, nullable=False),
     Field("launched_at", TIMESTAMP, nullable=False),
-    Field("samplesheet", STRING),                    # where the samplesheet was saved, if anywhere
     Field("note", STRING),
 ]
 
 # ---------------------------------------------------------------------------
-# Exclusions table (dashboard): one row per exclusion scope. `run` and
-# `workflow` are "" for "every run" / "every workflow". `until` null means
-# excluded until lifted.
+# Queue table (dashboard): whether a read set is waiting to be run. A read
+# set with no row is in the queue (new BaseSpace reads join automatically);
+# launching takes samples out; people can take samples out or put them back.
 # ---------------------------------------------------------------------------
-EXCLUSION_FIELDS: List[Field] = [
-    Field("id_alt", STRING, nullable=False),
-    Field("run", STRING, nullable=False, default=""),
-    Field("workflow", STRING, nullable=False, default=""),
-    Field("id", STRING),
-    Field("reason", STRING, nullable=False),
-    Field("active", BOOL, nullable=False, default=True),
-    Field("until", TIMESTAMP),
-    Field("excluded_by", STRING, nullable=False),
-    Field("excluded_at", TIMESTAMP, nullable=False),
-    Field("lifted_by", STRING),
-    Field("lifted_at", TIMESTAMP),
+QUEUE_FIELDS: List[Field] = [
+    Field("id", STRING, nullable=False),
+    Field("run", STRING, nullable=False),            # BaseSpace run
+    Field("timestamp", INT64, nullable=False),       # read set generation
+    Field("id_alt", STRING, nullable=False, default=""),
+    Field("queued", BOOL, nullable=False),
+    Field("changed_by", STRING, nullable=False),
+    Field("changed_at", TIMESTAMP, nullable=False),
+    Field("reason", STRING),                         # e.g. "launched phoenix_20261221-1500", or a note
+    Field("launch_id", STRING),                      # set when a launch took it out
 ]
 
 
@@ -207,13 +207,13 @@ METADATA_SCHEMA = to_arrow_schema(METADATA_FIELDS)
 RESULTS_SCHEMA = to_arrow_schema(RESULTS_FIELDS)
 SAMPLESHEET_SCHEMA = to_arrow_schema(SAMPLESHEET_FIELDS)
 LAUNCH_SCHEMA = to_arrow_schema(LAUNCH_FIELDS)
-EXCLUSION_SCHEMA = to_arrow_schema(EXCLUSION_FIELDS)
+QUEUE_SCHEMA = to_arrow_schema(QUEUE_FIELDS)
 FIELDS_BY_TABLE = {"metadata": METADATA_FIELDS, "results": RESULTS_FIELDS,
                    "samplesheet": SAMPLESHEET_FIELDS, "launches": LAUNCH_FIELDS,
-                   "exclusions": EXCLUSION_FIELDS}
+                   "queue": QUEUE_FIELDS}
 SCHEMA_BY_TABLE = {"metadata": METADATA_SCHEMA, "results": RESULTS_SCHEMA,
                    "samplesheet": SAMPLESHEET_SCHEMA, "launches": LAUNCH_SCHEMA,
-                   "exclusions": EXCLUSION_SCHEMA}
+                   "queue": QUEUE_SCHEMA}
 LIST_COLUMNS = {f.name for f in RESULTS_FIELDS if f.type == STRING_LIST}
 
 
