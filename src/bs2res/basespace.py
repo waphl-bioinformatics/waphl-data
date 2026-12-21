@@ -265,7 +265,9 @@ class BaseSpace:
     def fastq_datasets(self, run_id: str, dataset_types: Optional[str] = None) -> List[Dict[str, Any]]:
         if dataset_types is None:
             dataset_types = config.settings().bs2res.dataset_types
-        params = {"inputruns": run_id, "include": "Properties"}
+        # No include=Properties: BaseSpace rejects it without a PropertyFilters
+        # value, and dataset_sample_name() works from the dataset name.
+        params = {"inputruns": run_id}
         if dataset_types:
             params["datasettypes"] = dataset_types
         return list(self.paged_v2("v2/datasets", params))

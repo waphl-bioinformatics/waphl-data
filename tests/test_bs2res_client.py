@@ -95,3 +95,12 @@ def test_pick_samplesheet_prefers_top_level_newest():
              {"Name": "RunInfo.xml", "Path": "RunInfo.xml"}]
     assert bs.pick_samplesheet(files)["Name"] == "SampleSheetUsed.csv"
     assert bs.pick_samplesheet([{"Name": "RunInfo.xml"}]) is None
+
+
+def test_fastq_datasets_request_is_accepted_by_basespace():
+    # BaseSpace returns BAD_REQUEST for include=Properties without PropertyFilters.
+    sess = Session(lambda url, params, headers: Resp(body={"Items": [], "Paging": {"TotalCount": 0}}))
+    bs.BaseSpace(ENV, session=sess).fastq_datasets("123", dataset_types="illumina.fastq.v1.8")
+    url, params, _ = sess.calls[0]
+    assert url.endswith("v2/datasets") and params["inputruns"] == "123"
+    assert "include" not in params and params["datasettypes"] == "illumina.fastq.v1.8"
