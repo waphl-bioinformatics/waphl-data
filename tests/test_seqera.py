@@ -42,10 +42,9 @@ def test_build_launch_merges_launchpad_config_and_run_paths():
                                  run_name="phoenix_20261221-1500")
     assert launch["computeEnvId"] == "ce-1" and launch["revision"] == "v2.1.1"            # launch.json wins
     assert "id" not in launch and "sessionId" not in launch and "computeEnv" not in launch
-    params = json.loads(launch["paramsText"])
-    assert params == {"kraken2db": "s3://db/k2", "min_reads": 500,                        # YAML parsed, merged
-                      "input": "s3://prod/workflow/phoenix/runs/phoenix_20261221-1500/manifest.csv",
-                      "outdir": "s3://prod/workflow/phoenix/runs/phoenix_20261221-1500"}
+    text = launch["paramsText"]                                                          # YAML kept, merged
+    assert "kraken2db: s3://db/k2" in text and "min_reads: 100" not in text
+    assert '"input": "s3://prod/workflow/phoenix/runs/phoenix_20261221-1500/manifest.csv"' in text
     assert launch["configText"].startswith("process.cpus = 2") and "8 GB" in launch["configText"]
     assert launch["runName"] == "phoenix_20261221-1500" and launch["configProfiles"] == ["aws"]
 
@@ -123,3 +122,29 @@ def test_client_errors_are_readable():
         client.launch({"pipeline": "x"})
     with pytest.raises(seqera.SeqeraError, match="workspace ID"):
         seqera.Seqera("TOKEN", "https://api", "", session=FakeSeqera())
+
+
+def test_yaml_params_merged_as_text():
+    text = ("# Launchpad defaults\n"
+            "kraken2db: s3://db/k2\n"
+            "input: s3://old/manifest.csv\n"
+            "busco:\n  lineage: bacteria\n  mode: genome\n"
+            "outdir:\n  - s3://old/out\n"
+            "'quoted key': keep\n"
+            "skip_list:\n- a\n- b\n"
+            "min_reads: 100   # comment\n")
+    out = seqera._merge_params(text, {"min_reads": 500, "busco": {"lineage": "enterobacterales"},
+                                      "input": "s3://m", "outdir": "s3://o", "new-param": [1, "two"]})
+    assert "s3://old" not in out and "min_reads: 100" not in out and "mode: genome" not in out
+    assert "# Launchpad defaults" in out and "'quoted key': keep" in out and "- b" in out
+    yaml = pytest.importorskip("yaml")                       # dev check only; the app doesn't need PyYAML
+    assert yaml.safe_load(out) == {"kraken2db": "s3://db/k2", "quoted key": "keep", "skip_list": ["a", "b"],
+                                   "min_reads": 500, "busco": {"lineage": "enterobacterales"},
+                                   "input": "s3://m", "outdir": "s3://o", "new-param": [1, "two"]}
+
+
+def test_json_params_stay_json_and_bad_json_is_refused():
+    assert json.loads(seqera._merge_params('{"a": 1, "input": "x"}', {"input": "s3://m"})) == {"a": 1, "input": "s3://m"}
+    assert json.loads(seqera._merge_params("", {"input": "s3://m"})) == {"input": "s3://m"}
+    with pytest.raises(seqera.SeqeraError, match="look like JSON"):
+        seqera._merge_params('{"a": 1,', {"input": "s3://m"})

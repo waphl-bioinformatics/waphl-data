@@ -210,8 +210,8 @@ def test_page_launch_remove_and_put_back(env, monkeypatch):
     at.text_input(key="rq_run_name_phoenix").input("phoenix_test-1").run()
     at.button(key="rq_launch").click().run()
     assert not at.exception, at.exception
-    assert http.launched and json.loads(http.launched[0]["paramsText"])["outdir"] == \
-        "s3://prod/workflow/phoenix/runs/phoenix_test-1"
+    assert http.launched and '"outdir": "s3://prod/workflow/phoenix/runs/phoenix_test-1"' in \
+        http.launched[0]["paramsText"]                     # the Launchpad's YAML parameters, merged as text
     body = boto3.client("s3").get_object(Bucket="prod", Key="workflow/phoenix/runs/phoenix_test-1/manifest.csv")["Body"].read()
     assert body.decode().startswith("sample,fastq_1,fastq_2") and "timestamp=200" in body.decode()
     assert _tabs(at) == ["In queue (0)", "Not in queue (3)"]

@@ -110,19 +110,60 @@ def check_run_name(run: str) -> None:
 # ---------------------------------------------------------------------------
 # Launch request
 # ---------------------------------------------------------------------------
-def _parse_params(text: Optional[str]) -> Dict[str, Any]:
+def _parse_params(text: Optional[str]) -> Optional[Dict[str, Any]]:
+    """The Launchpad's parameters as a dict when they're JSON ({} when empty),
+    or None when they're YAML (merged as text by _merge_params)."""
     if not text or not str(text).strip():
         return {}
     try:
         value = json.loads(text)
     except ValueError:
-        import yaml
-        value = yaml.safe_load(text)
+        if str(text).lstrip().startswith(("{", "[")):
+            raise SeqeraError("The Launchpad's parameters look like JSON but don't parse; fix them in Seqera")
+        return None
     if value is None:
         return {}
     if not isinstance(value, dict):
         raise SeqeraError("The Launchpad's parameters aren't a JSON/YAML object")
     return value
+
+
+def _top_level_key(line: str) -> Optional[str]:
+    """The key of a top-level YAML mapping line ("key: ..." at column 0), else None."""
+    m = re.match(r"""^(?:"([^"]+)"|'([^']+)'|([^\s#'"\-?:][^:#]*?))\s*:(?:\s|$)""", line)
+    if not m:
+        return None
+    return next(g for g in m.groups() if g is not None).strip()
+
+
+def _merge_yaml_params(text: str, overrides: Dict[str, Any]) -> str:
+    """Set top-level keys in YAML parameters without a YAML library.
+
+    Each overridden key's block (its line, plus the indented or "- " lines
+    under it) is removed, and the key is appended with its value as JSON, which
+    is valid YAML. Everything else -- comments, nesting, anchors -- is kept as
+    written."""
+    out, skipping = [], False
+    for line in str(text).splitlines():
+        key = _top_level_key(line)
+        if key is not None:
+            skipping = key in overrides
+        elif skipping and line.strip() and not (line[0].isspace() or line.startswith("- ") or line.strip() == "-"):
+            skipping = False                              # a new top-level item that isn't a mapping key
+        if not skipping:
+            out.append(line)
+    while out and not out[-1].strip():
+        out.pop()
+    out += [f"{json.dumps(k)}: {json.dumps(v)}" for k, v in overrides.items()]
+    return "\n".join(out) + "\n"
+
+
+def _merge_params(text: Optional[str], overrides: Dict[str, Any]) -> str:
+    params = _parse_params(text)
+    if params is None:
+        return _merge_yaml_params(text, overrides)
+    params.update(overrides)
+    return json.dumps(params, indent=2)
 
 
 def build_launch(cfg: Dict[str, Any], base: Optional[Dict[str, Any]], *, manifest: str, outdir: str,
@@ -144,11 +185,10 @@ def build_launch(cfg: Dict[str, Any], base: Optional[Dict[str, Any]], *, manifes
         if cfg.get(key) not in (None, "", []):
             launch[field] = cfg[key]
 
-    params = _parse_params(launch.get("paramsText"))
-    params.update(cfg.get("params") or {})
-    params[cfg.get("input_param", "input")] = manifest
-    params[cfg.get("outdir_param", "outdir")] = outdir
-    launch["paramsText"] = json.dumps(params, indent=2)
+    overrides = dict(cfg.get("params") or {})
+    overrides[cfg.get("input_param", "input")] = manifest
+    overrides[cfg.get("outdir_param", "outdir")] = outdir
+    launch["paramsText"] = _merge_params(launch.get("paramsText"), overrides)
 
     config_parts = [launch.get("configText") or "", cfg.get("_config_text") or ""]
     text = "\n\n".join(p.strip() for p in config_parts if p and p.strip())
