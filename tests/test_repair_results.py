@@ -84,41 +84,41 @@ def statuses(report):
     return {(r.id, r.item): r.status for r in report.itertuples()}
 
 
-def test_dry_run_finds_and_explains_every_gap(bucket, tmp_path):
+def test_dry_run_checks_only_reads_assemblies_and_species(bucket, tmp_path):
     out = tmp_path / "report.csv"
     rc = rr.main(["--bucket", str(bucket), "--out", str(out)])
     report = pd.read_csv(out)
     st = statuses(report)
+    assert set(report["item"]) <= {"raw_reads", "assembly", "species", "summary"}   # nothing else is checked
     assert st[("A", "assembly")] == "filled_from_metadata"          # typed "other", matched by pattern
-    assert st[("A", "species")] == "filled" and st[("A", "read_depth")] == "filled"
-    assert st[("A", "gc_ratio")] == "uncastable"                    # "abc"
-    assert ("A", "qc_status") not in st                              # present: never touched
-    assert st[("A", "subtype_1")] == "not_in_summary"
-    assert st[("B", "summary")] == "filled_from_data_dir"
-    assert st[("B", "species")] == "filled" and st[("B", "run_timestamp")] == "filled"
+    assert st[("A", "species")] == "filled"
+    assert ("A", "summary") not in st                                # has one: not looked for
+    assert st[("B", "summary")] == "filled_from_data_dir"           # looked for only to read the species
+    assert st[("B", "species")] == "filled"
     assert st[("D", "assembly")] == "recorded_object_missing"
-    assert st[("E", "summary")] == "ambiguous"
-    assert st[("V", "assembly")] == "filled_from_data_dir"
-    assert ("W", "assembly") not in st                               # VAPER "no reference": no assembly expected
-    assert st[("W", "species")] == "empty_in_summary"
+    assert st[("D", "species")] == "no_matching_row"
+    assert st[("E", "summary")] == "ambiguous" and st[("E", "species")] == "no_summary"
+    assert st[("V", "assembly")] == "filled_from_data_dir" and st[("V", "species")] == "filled"
+    assert st[("V", "raw_reads")] == "not_found"
+    assert ("W", "assembly") not in st and ("W", "species") not in st   # VAPER "no reference": neither expected
+    assert st[("W", "raw_reads")] == "not_found"
     assert rc == 1                                                   # unresolved gaps remain
-    # dry run wrote nothing
     res = io_ops.read_delta_as_pandas(str(bucket / "tables/results")).set_index("id")
-    assert pd.isna(res.loc["A", "species"])
+    assert pd.isna(res.loc["A", "species"])                          # dry run wrote nothing
 
 
 def test_apply_fills_results_and_metadata(bucket, tmp_path):
     rr.main(["--bucket", str(bucket), "--out", str(tmp_path / "r.csv"), "--apply"])
     res = io_ops.read_delta_as_pandas(str(bucket / "tables/results")).set_index(["id", "reference"])
     a = res.loc[("A", "")]
-    assert a["species"] == "E. coli" and a["read_depth"] == 55.5 and a["genome_length"] == 5000000
-    assert a["qc_status"] == "PASS" and pd.isna(a["gc_ratio"])
+    assert a["species"] == "E. coli" and a["qc_status"] == "PASS"
+    assert pd.isna(a["read_depth"]) and pd.isna(a["genome_length"])            # other values: not touched
     assert list(a["assembly"])[0].endswith("A.filtered.scaffolds.fa.gz")
-    assert a["run_timestamp"] == pd.Timestamp("2026-11-01T00:00:00Z")          # present: kept
     b = res.loc[("B", "")]
-    assert b["summary"].endswith("B_summaryline.tsv") and b["qc_status"] == "FAIL"
-    assert b["run_timestamp"] == pd.Timestamp(200, unit="s", tz="UTC")
+    assert b["summary"].endswith("B_summaryline.tsv") and b["species"] == "K. pneumoniae"
+    assert pd.isna(b["qc_status"]) and pd.isna(b["run_timestamp"])
     assert list(res.loc[("V", "refA"), "assembly"])[0].endswith("V_refA.fa.gz")   # only the matching reference
+    assert res.loc[("V", "refA"), "species"] == "Flu A"
     assert pd.isna(res.loc[("E", ""), "summary"])
 
     meta = io_ops.read_delta_as_pandas(str(bucket / "tables/metadata")).set_index("file")
@@ -172,7 +172,7 @@ def test_accepted_only_skips_rejected_results(bucket, tmp_path):
 def test_overview_lists_rows_without_looking_anything_up(bucket, tmp_path, monkeypatch):
     def boom(*a, **k):
         raise AssertionError("--overview must not look anything up")
-    for name in ("fill_file", "fill_values", "summary_timestamp"):
+    for name in ("fill_file", "fill_values"):
         monkeypatch.setattr(rr.Repairer, name, boom)
     monkeypatch.setattr(rr.Store, "list", boom)
     monkeypatch.setattr(rr.Store, "exists", boom)
@@ -181,11 +181,14 @@ def test_overview_lists_rows_without_looking_anything_up(bucket, tmp_path, monke
     ov = pd.read_csv(tmp_path / "ov.csv", keep_default_na=False).set_index("id")
     assert rc == 1
     assert set(ov.index) == {"A", "B", "D", "E", "V", "W", "R"}
-    assert ov.loc["B", "missing_files"] == "summary" and "species" in ov.loc["B", "missing_values"].split(";")
-    assert ov.loc["A", "missing_files"] == "assembly" and "qc_status" not in ov.loc["A", "missing_values"]
-    assert "assembly" not in ov.loc["W", "missing_files"]            # VAPER "no reference": no assembly expected
-    assert ov.loc["R", "status"] == "reject"
-    assert str(ov.loc["B", "missing_run_timestamp"]) == "True" and str(ov.loc["A", "missing_run_timestamp"]) == "False"
+    t = lambda sid, col: str(ov.loc[sid, col]) == "True"          # noqa: E731
+    assert t("A", "missing_assembly") and t("A", "missing_species") and not t("A", "missing_raw_reads")
+    assert t("B", "missing_species") and not t("B", "has_summary") and not t("B", "missing_assembly")
+    assert t("V", "missing_raw_reads") and t("V", "missing_assembly") and t("V", "missing_species")
+    assert t("W", "missing_raw_reads") and not t("W", "missing_assembly") and not t("W", "missing_species")
+    assert ov.loc["R", "status"] == "reject" and ov.loc["A", "n_missing"] == 2
+    assert not any(c.startswith("missing_") and c not in
+                   ("missing_raw_reads", "missing_assembly", "missing_species") for c in ov.columns)
     after = io_ops.read_delta_as_pandas(str(bucket / "tables/results"))
     assert len(after) == len(before) and not (tmp_path / "repair_report.csv").exists()
     acc = rr.main(["--bucket", str(bucket), "--overview", "--accepted-only", "--out", str(tmp_path / "acc.csv")])

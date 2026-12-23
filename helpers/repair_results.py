@@ -2,38 +2,36 @@
 """
 Find and fill gaps in the results table, using each workflow's scheme.
 
-For every results row, the workflow's scheme (schemes/<workflow>.json) says
-what should be there:
+Only three things are checked, for the rows that should have them:
 
-  files    one column per reportable file type in the scheme (summary,
-           assembly, log, ...) plus raw_reads
-  values   every summary column the scheme maps (qc_status, species, ...)
+  raw_reads  every row
+  assembly   every row, except VAPER rows with no reference (VAPER found
+             nothing to assemble)
+  species    every row of a workflow whose scheme maps a species column,
+             except VAPER rows with no reference
 
-A gap is a file column that is empty or a mapped summary value that is null.
-Each gap is looked for, in order:
+Other files and summary values are left alone. Each missing file is looked
+for, in order:
 
-  1. the metadata table: files of the same workflow and run, for the same
-     sample (id_alt) -- or, for file types a run can share (summary, log),
-     the run's shared files. A row counts if its type is the gap's type, or
-     its file name matches the scheme's patterns for that type (rows typed
-     "other" by an older scheme). The newest copy of each file is used and the
-     object must exist. A metadata row that gets used is marked reportable,
+  1. the metadata table: files of the same workflow and run for the same
+     sample (id_alt). A row counts if its type is the gap's type, or its file
+     name matches the scheme's patterns for that type (rows typed "other" by
+     an older scheme). The newest copy of each file is used and the object
+     must exist. A metadata row that gets used is marked reportable,
      inspected (by "repair_results") and given the right type.
-  2. the data dir: data/id=<sample>/workflow=<w>/run=<run>/... (and the run's
-     shared files under data/id=/...), for files matching the scheme's
-     patterns for the type. Files found here are also ADDED to the metadata
-     table (origin "recovered:<path>", since where they first came from is no
-     longer known).
+  2. the data dir: data/id=<sample>/workflow=<w>/run=<run>/..., for files
+     matching the scheme's patterns for the type. Files found here are also
+     ADDED to the metadata table (origin "recovered:<path>", since where they
+     first came from is no longer known).
 
-  values   once a row has a summary file, the summary is opened and missing
-           values are read from the sample's line, mapped and typed the way the
-           Inspect page does it (same column aliases, "_T<n>" replicate suffix
-           dropped from ids, VAPER matched on sample and reference). Values
-           already present are never changed. A missing run_timestamp is filled
-           from the summary file's timestamp.
+A missing species is read from the row's summary file, mapped and typed the
+way the Inspect page does it (same column aliases, "_T<n>" replicate suffix
+dropped from ids, VAPER matched on sample and reference). When the row has no
+summary file, the summary is first looked for the same way as the files above
+(the run's shared files included) and, if found, recorded on the row too.
 
 Only empty cells are filled; nothing in the results table is overwritten. A
-summary gap with more than one candidate file is left alone and reported
+summary with more than one candidate file is left alone and reported
 (ambiguous) rather than guessed.
 
 Dry run by default: writes the report (--out, default repair_report.csv) and
@@ -50,8 +48,8 @@ Usage (repo root; AWS credentials for the results bucket):
   PYTHONPATH=src python helpers/repair_results.py --bucket <res-bucket> --apply
 
 --overview lists the rows that need addressing before anything is attempted:
-one line per row with its missing files and values (--out, default
-repair_overview.csv) and counts by workflow, item and run. It reads only the
+one line per row with its missing raw reads, assembly and species (--out,
+default repair_overview.csv) and counts by workflow, item and run. It reads only the
 results table and the schemes: no metadata lookups, no data-dir listing, no
 summaries opened, nothing written.
 
@@ -88,6 +86,9 @@ _REPLICATE_RX = re.compile(r"_T\d+$")
 _KEY_RX = re.compile(r"(?:^|/)data/id=(?P<id>[^/]*)/workflow=(?P<workflow>[^/]*)/run=(?P<run>[^/]*)/"
                      r"file=(?P<file>[^/]*)/timestamp=(?P<ts>\d+)/(?P<name>[^/]+)$")
 SUMMARY_FIELDS = {f.name: f for f in schemas.RESULTS_SUMMARY_FIELDS}
+# What the helper checks: files, then summary values (see the module docstring).
+TARGET_FILES = (file_typing.READS_TYPE, "assembly")
+TARGET_VALUES = ("species",)
 
 
 # ---------------------------------------------------------------------------
@@ -440,16 +441,6 @@ class Repairer:
                 self.result_changes[i][f] = v
                 self.note(row, f, "filled", "", v if not hasattr(v, "item") else v.item())
 
-    def summary_timestamp(self, uri: str) -> Optional[int]:
-        hit = self.meta[self.meta["current"] == uri]["timestamp"]
-        if len(hit):
-            return int(hit.max())
-        if uri in self.meta_new:
-            return int(self.meta_new[uri]["timestamp"])
-        m = re.search(r"/timestamp=(\d+)/", uri)
-        return int(m.group(1)) if m else None
-
-    # ----- main -----
     def _rows(self):
         """(index, row dict, scheme) for each results row with a scheme."""
         for i, row in self.results.iterrows():
@@ -462,49 +453,46 @@ class Repairer:
                 yield i, row, scheme
 
     @staticmethod
-    def gaps(row, scheme) -> Tuple[List[str], List[str], bool]:
-        """(missing file columns, missing summary values, run_timestamp missing) for one row."""
-        files = []
-        for ftype in scheme.file_types:
-            if ftype not in row or not is_empty(row.get(ftype)):
-                continue
-            if (ftype == "assembly" and row["workflow_alt"] == "vaper"
-                    and row.get("reference") in ("", VAPER_NO_REF)):
-                continue                                              # VAPER found no reference: no assembly
-            files.append(ftype)
-        values = [f for f in scheme.value_fields if f in row and is_empty(row.get(f))]
-        return files, values, ("run_timestamp" in row and is_empty(row.get("run_timestamp")))
+    def gaps(row, scheme) -> Tuple[List[str], List[str]]:
+        """(missing raw_reads/assembly, missing species) for one row, counting
+        only what this row should have."""
+        no_ref = row["workflow_alt"] == "vaper" and row.get("reference") in ("", VAPER_NO_REF)
+        files = [f for f in TARGET_FILES
+                 if f in scheme.file_types and f in row and is_empty(row.get(f)) and not (f == "assembly" and no_ref)]
+        values = [] if no_ref else [f for f in TARGET_VALUES
+                                    if f in scheme.value_fields and f in row and is_empty(row.get(f))]
+        return files, values
 
     def overview(self) -> pd.DataFrame:
         """One line per results row with gaps; nothing is looked up, opened or changed."""
         out = []
         for i, row, scheme in self._rows():
-            files, values, no_ts = self.gaps(row, scheme)
-            if not (files or values or no_ts):
+            files, values = self.gaps(row, scheme)
+            if not (files or values):
                 continue
+            missing = set(files) | set(values)
             out.append({c: row[c] for c in ("workflow_alt", "run", "id", "id_alt", "reference")} | {
                 "status": "" if schemas.is_missing(row.get("status")) else str(row.get("status")),
-                "missing_files": ";".join(files), "missing_values": ";".join(values),
-                "missing_run_timestamp": no_ts, "n_missing": len(files) + len(values) + int(no_ts)})
-        cols = ["workflow_alt", "run", "id", "id_alt", "reference", "status", "missing_files", "missing_values",
-                "missing_run_timestamp", "n_missing"]
+                **{f"missing_{t}": t in missing for t in TARGET_FILES + TARGET_VALUES},
+                "has_summary": not is_empty(row.get("summary")), "n_missing": len(missing)})
+        cols = ["workflow_alt", "run", "id", "id_alt", "reference", "status",
+                *[f"missing_{t}" for t in TARGET_FILES + TARGET_VALUES], "has_summary", "n_missing"]
         return pd.DataFrame(out, columns=cols)
 
     def run(self) -> pd.DataFrame:
         for i, row, scheme in self._rows():
-            files, missing, no_ts = self.gaps(row, scheme)
+            files, values = self.gaps(row, scheme)
             for ftype in files:
                 paths = self.fill_file(i, row, ftype, scheme)
                 if paths:
-                    self.result_changes[i][ftype] = paths[0] if ftype == "summary" else paths
-            if missing:
-                self.fill_values(i, row, scheme, missing)
-            if no_ts:
-                uri = self.current_summary(row)
-                ts = self.summary_timestamp(uri) if uri else None
-                if ts:
-                    self.result_changes[i]["run_timestamp"] = pd.Timestamp(ts, unit="s", tz="UTC")
-                    self.note(row, "run_timestamp", "filled", "from the summary file's timestamp", ts)
+                    self.result_changes[i][ftype] = paths
+            if not values:
+                continue
+            if not self.current_summary(row) and "summary" in scheme.file_types and "summary" in row:
+                paths = self.fill_file(i, row, "summary", scheme)           # needed to read the species
+                if paths:
+                    self.result_changes[i]["summary"] = paths[0]
+            self.fill_values(i, row, scheme, values)
         return pd.DataFrame(self.report, columns=["workflow_alt", "run", "id", "id_alt", "reference", "item",
                                                   "status", "detail", "value"])
 
@@ -568,11 +556,13 @@ def print_overview(ov: pd.DataFrame, n_rows: int, out: str) -> int:
     print(f"{len(ov)} of {n_rows} results row(s) have gaps.\n")
     print("Rows by workflow and status:")
     print(ov.groupby(["workflow_alt", "status"]).size().rename("rows").to_string())
-    items = pd.concat([ov["missing_files"].str.split(";").explode(), ov["missing_values"].str.split(";").explode(),
-                       pd.Series(["run_timestamp"] * int(ov["missing_run_timestamp"].sum()), dtype=object)])
-    items = items[items.astype(bool)]
     print("\nRows missing each item:")
-    print(items.value_counts().rename("rows").to_string())
+    for t in TARGET_FILES + TARGET_VALUES:
+        n = int(ov[f"missing_{t}"].sum())
+        extra = ""
+        if t in TARGET_VALUES and n:
+            extra = f"  ({int((ov[f'missing_{t}'] & ~ov['has_summary']).sum())} with no summary file recorded)"
+        print(f"  {t:<10} {n}{extra}")
     runs = ov.groupby(["workflow_alt", "run"]).agg(rows=("id", "size"), gaps=("n_missing", "sum"))
     print(f"\nRuns with the most gaps (of {len(runs)}):")
     print(runs.sort_values("gaps", ascending=False).head(15).to_string())

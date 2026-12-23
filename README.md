@@ -308,18 +308,20 @@ When it's ready, `unset interim_gba.output_key` to write `tables/gba.csv` again.
 
 ## Repairing gaps in the results table
 
-`helpers/repair_results.py` checks every results row against its workflow's scheme and fills what's missing:
+`helpers/repair_results.py` checks results rows for missing **raw reads**, **assemblies** and **species**,
+for the rows that should have them (VAPER rows with no reference aren't expected to have an assembly or a
+species), and fills them:
 
-- **Files** (a reportable file type the row has no path for): looked for first in the metadata table (same
-  workflow and run; the sample's own files, or the run's shared files for types a run can share), matching on
-  type or on the scheme's file patterns; then in the data dir (`data/id=<sample>/workflow=<w>/run=<run>/...`).
-  Files found in the data dir are added to the metadata table; metadata rows that get used are marked
-  reportable and inspected (by `repair_results`) with the right type.
-- **Summary values** (a mapped summary column that's null): read from the row's summary file the same way the
-  Inspect page reads it. A missing `run_timestamp` is filled from the summary file's timestamp.
+- **Raw reads and assemblies**: looked for first in the metadata table (same workflow, run and sample),
+  matching on type or on the scheme's file patterns; then in the data dir
+  (`data/id=<sample>/workflow=<w>/run=<run>/...`). Files found in the data dir are added to the metadata
+  table; metadata rows that get used are marked reportable and inspected (by `repair_results`) with the
+  right type.
+- **Species**: read from the row's summary file the same way the Inspect page reads it. If the row has no
+  summary file, it's looked for the same way first and recorded on the row when found.
 
-Only empty cells are filled. Ambiguous cases (two possible summary files) and files recorded in the metadata
-table but missing from the bucket are reported, not guessed.
+Other files and summary values aren't checked. Only empty cells are filled. Ambiguous cases (two possible
+summary files) and files recorded in the metadata table but missing from the bucket are reported, not guessed.
 
 ```bash
 PYTHONPATH=src python helpers/repair_results.py --bucket <res-bucket>                      # dry run + report
