@@ -167,3 +167,28 @@ def test_accepted_only_skips_rejected_results(bucket, tmp_path):
     res = io_ops.read_delta_as_pandas(str(bucket / "tables/results")).set_index("id")
     assert pd.isna(res.loc["R", "summary"]) and res.loc["R", "status"] == "reject"
     assert pd.notna(res.loc["B", "summary"])
+
+
+def test_overview_lists_rows_without_looking_anything_up(bucket, tmp_path, monkeypatch):
+    def boom(*a, **k):
+        raise AssertionError("--overview must not look anything up")
+    for name in ("fill_file", "fill_values", "summary_timestamp"):
+        monkeypatch.setattr(rr.Repairer, name, boom)
+    monkeypatch.setattr(rr.Store, "list", boom)
+    monkeypatch.setattr(rr.Store, "exists", boom)
+    before = io_ops.read_delta_as_pandas(str(bucket / "tables/results"))
+    rc = rr.main(["--bucket", str(bucket), "--overview", "--out", str(tmp_path / "ov.csv")])
+    ov = pd.read_csv(tmp_path / "ov.csv", keep_default_na=False).set_index("id")
+    assert rc == 1
+    assert set(ov.index) == {"A", "B", "D", "E", "V", "W", "R"}
+    assert ov.loc["B", "missing_files"] == "summary" and "species" in ov.loc["B", "missing_values"].split(";")
+    assert ov.loc["A", "missing_files"] == "assembly" and "qc_status" not in ov.loc["A", "missing_values"]
+    assert "assembly" not in ov.loc["W", "missing_files"]            # VAPER "no reference": no assembly expected
+    assert ov.loc["R", "status"] == "reject"
+    assert str(ov.loc["B", "missing_run_timestamp"]) == "True" and str(ov.loc["A", "missing_run_timestamp"]) == "False"
+    after = io_ops.read_delta_as_pandas(str(bucket / "tables/results"))
+    assert len(after) == len(before) and not (tmp_path / "repair_report.csv").exists()
+    acc = rr.main(["--bucket", str(bucket), "--overview", "--accepted-only", "--out", str(tmp_path / "acc.csv")])
+    assert acc == 1 and "R" not in set(pd.read_csv(tmp_path / "acc.csv")["id"])
+    with pytest.raises(SystemExit):
+        rr.main(["--bucket", str(bucket), "--overview", "--apply"])

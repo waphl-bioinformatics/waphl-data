@@ -45,8 +45,15 @@ since it rewrites the result rows it fills.
 Usage (repo root; AWS credentials for the results bucket):
   PYTHONPATH=src python helpers/repair_results.py --bucket <res-bucket>
   PYTHONPATH=src python helpers/repair_results.py --bucket <res-bucket> --workflow-alt phoenix --run <run>
+  PYTHONPATH=src python helpers/repair_results.py --bucket <res-bucket> --overview
   PYTHONPATH=src python helpers/repair_results.py --bucket <res-bucket> --accepted-only
   PYTHONPATH=src python helpers/repair_results.py --bucket <res-bucket> --apply
+
+--overview lists the rows that need addressing before anything is attempted:
+one line per row with its missing files and values (--out, default
+repair_overview.csv) and counts by workflow, item and run. It reads only the
+results table and the schemes: no metadata lookups, no data-dir listing, no
+summaries opened, nothing written.
 
 --accepted-only repairs accepted results only (status=accept): rejected rows
 are neither checked, reported nor written.
@@ -443,28 +450,56 @@ class Repairer:
         return int(m.group(1)) if m else None
 
     # ----- main -----
-    def run(self) -> pd.DataFrame:
+    def _rows(self):
+        """(index, row dict, scheme) for each results row with a scheme."""
         for i, row in self.results.iterrows():
             row = row.to_dict()
             row["_i"] = i
             for c in ("id", "id_alt", "run", "workflow_alt", "reference"):
                 row[c] = "" if schemas.is_missing(row.get(c)) else str(row.get(c))
             scheme = self.schemes.get(row["workflow_alt"])
-            if scheme is None:
+            if scheme is not None:
+                yield i, row, scheme
+
+    @staticmethod
+    def gaps(row, scheme) -> Tuple[List[str], List[str], bool]:
+        """(missing file columns, missing summary values, run_timestamp missing) for one row."""
+        files = []
+        for ftype in scheme.file_types:
+            if ftype not in row or not is_empty(row.get(ftype)):
                 continue
-            for ftype in scheme.file_types:
-                if ftype not in row or not is_empty(row.get(ftype)):
-                    continue
-                if (ftype == "assembly" and row["workflow_alt"] == "vaper"
-                        and row.get("reference") in ("", VAPER_NO_REF)):
-                    continue                                          # VAPER found no reference: no assembly
+            if (ftype == "assembly" and row["workflow_alt"] == "vaper"
+                    and row.get("reference") in ("", VAPER_NO_REF)):
+                continue                                              # VAPER found no reference: no assembly
+            files.append(ftype)
+        values = [f for f in scheme.value_fields if f in row and is_empty(row.get(f))]
+        return files, values, ("run_timestamp" in row and is_empty(row.get("run_timestamp")))
+
+    def overview(self) -> pd.DataFrame:
+        """One line per results row with gaps; nothing is looked up, opened or changed."""
+        out = []
+        for i, row, scheme in self._rows():
+            files, values, no_ts = self.gaps(row, scheme)
+            if not (files or values or no_ts):
+                continue
+            out.append({c: row[c] for c in ("workflow_alt", "run", "id", "id_alt", "reference")} | {
+                "status": "" if schemas.is_missing(row.get("status")) else str(row.get("status")),
+                "missing_files": ";".join(files), "missing_values": ";".join(values),
+                "missing_run_timestamp": no_ts, "n_missing": len(files) + len(values) + int(no_ts)})
+        cols = ["workflow_alt", "run", "id", "id_alt", "reference", "status", "missing_files", "missing_values",
+                "missing_run_timestamp", "n_missing"]
+        return pd.DataFrame(out, columns=cols)
+
+    def run(self) -> pd.DataFrame:
+        for i, row, scheme in self._rows():
+            files, missing, no_ts = self.gaps(row, scheme)
+            for ftype in files:
                 paths = self.fill_file(i, row, ftype, scheme)
                 if paths:
                     self.result_changes[i][ftype] = paths[0] if ftype == "summary" else paths
-            missing = [f for f in scheme.value_fields if f in row and is_empty(row.get(f))]
             if missing:
                 self.fill_values(i, row, scheme, missing)
-            if "run_timestamp" in row and is_empty(row.get("run_timestamp")):
+            if no_ts:
                 uri = self.current_summary(row)
                 ts = self.summary_timestamp(uri) if uri else None
                 if ts:
@@ -525,6 +560,26 @@ def apply(store: Store, rep: Repairer) -> None:
         print(f"  updated {len(res)} results row(s): {', '.join(cols)}")
 
 
+def print_overview(ov: pd.DataFrame, n_rows: int, out: str) -> int:
+    ov.to_csv(out, index=False)
+    if ov.empty:
+        print(f"No gaps in {n_rows} results row(s).")
+        return 0
+    print(f"{len(ov)} of {n_rows} results row(s) have gaps.\n")
+    print("Rows by workflow and status:")
+    print(ov.groupby(["workflow_alt", "status"]).size().rename("rows").to_string())
+    items = pd.concat([ov["missing_files"].str.split(";").explode(), ov["missing_values"].str.split(";").explode(),
+                       pd.Series(["run_timestamp"] * int(ov["missing_run_timestamp"].sum()), dtype=object)])
+    items = items[items.astype(bool)]
+    print("\nRows missing each item:")
+    print(items.value_counts().rename("rows").to_string())
+    runs = ov.groupby(["workflow_alt", "run"]).agg(rows=("id", "size"), gaps=("n_missing", "sum"))
+    print(f"\nRuns with the most gaps (of {len(runs)}):")
+    print(runs.sort_values("gaps", ascending=False).head(15).to_string())
+    print(f"\nOne line per row: {out}. Nothing was looked up or changed; run without --overview for a dry run.")
+    return 1
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--bucket", required=True, help="results bucket (or a local folder)")
@@ -533,12 +588,20 @@ def main(argv=None) -> int:
     ap.add_argument("--accepted-only", action="store_true",
                     help="only repair accepted results (status=accept); rejected rows are left alone")
     ap.add_argument("--schemes", default="schemes", help="scheme folder (default ./schemes)")
-    ap.add_argument("--out", default="repair_report.csv")
+    ap.add_argument("--out", help="report CSV (default repair_report.csv, or repair_overview.csv with --overview)")
+    ap.add_argument("--overview", action="store_true",
+                    help="only list the rows with gaps and what each is missing: reads the results table and "
+                         "schemes, looks nothing up, opens no files and writes nothing (not even a dry run)")
     ap.add_argument("--apply", action="store_true", help="write the fixes (default: dry run)")
     a = ap.parse_args(argv)
+    if a.overview and a.apply:
+        ap.error("--overview only reports; run again without it to --apply")
+    a.out = a.out or ("repair_overview.csv" if a.overview else "repair_report.csv")
 
     store = Store(a.bucket)
     schemes = load_schemes(a.schemes)
+    if not schemes:
+        ap.error(f"no workflow schemes found in {os.path.abspath(a.schemes)} (run from the repo root or set --schemes)")
     wfs = a.workflow_alt or sorted(schemes)
     filters = [("workflow_alt", "in", wfs)]
     # status is a partition column of the results table, so this only reads the accepted partitions.
@@ -546,6 +609,10 @@ def main(argv=None) -> int:
     results = io_ops.read_delta_as_pandas(store.uri(io_ops.RESULTS_PREFIX), filters=res_filters)
     if a.run:
         results = results[results["run"].isin(a.run)]
+    if a.overview:
+        no_meta = pd.DataFrame(columns=["id", "id_alt", "workflow", "workflow_alt", "run", "type", "origin",
+                                        "current", "file", "timestamp"])               # nothing to look things up in
+        return print_overview(Repairer(store, schemes, no_meta, results).overview(), len(results), a.out)
     meta = io_ops.read_delta_as_pandas(store.uri(io_ops.FILES_PREFIX), filters=filters)
     print(f"{len(results)} {'accepted ' if a.accepted_only else ''}results row(s), {len(meta)} metadata row(s), "
           f"schemes: {', '.join(wfs)}")
