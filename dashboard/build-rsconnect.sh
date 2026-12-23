@@ -61,7 +61,30 @@ if [ -z "${WHEEL_PATH}" ]; then
   exit 1
 fi
 
-echo "./dist/$(basename "${WHEEL_PATH}")" > dashboard-build/requirements.txt
+# Pin every dependency. Connect resolves requirements.txt with pip; given only
+# the wheel's open-ended ranges, pip backtracks through boto3/botocore/
+# aiobotocore releases until it gives up (ResolutionTooDeepError). With every
+# version pinned there is nothing to resolve. Pins are for this Python version
+# (the one rsconnect records for Connect to match). Set INDEX_URL to resolve
+# against the same index Connect installs from (e.g. its Package Manager), so
+# only versions it actually has are pinned.
+PY_VER="$("${PYTHON_BIN}" -c 'import sys; print(f"{sys.version_info[0]}.{sys.version_info[1]}")')"
+INDEX_ARGS=()
+if [ -n "${INDEX_URL:-}" ]; then
+  INDEX_ARGS=(--index-url "${INDEX_URL}")
+fi
+if command -v uv >/dev/null 2>&1; then
+  uv pip compile dashboard-build/pyproject.toml --python-version "${PY_VER}" --no-header \
+    ${INDEX_ARGS[@]+"${INDEX_ARGS[@]}"} -o dashboard-build/requirements.txt
+elif "${PYTHON_BIN}" -m piptools --version >/dev/null 2>&1; then
+  "${PYTHON_BIN}" -m piptools compile --quiet --no-header --strip-extras ${INDEX_ARGS[@]+"${INDEX_ARGS[@]}"} \
+    -o dashboard-build/requirements.txt dashboard-build/pyproject.toml
+else
+  echo "Error: need uv (https://docs.astral.sh/uv/) or pip-tools (${PYTHON_BIN} -m pip install pip-tools)" \
+       "to pin requirements.txt for Connect." >&2
+  exit 1
+fi
+echo "./dist/$(basename "${WHEEL_PATH}")" >> dashboard-build/requirements.txt
 
 echo "Generated requirements.txt:"
 cat dashboard-build/requirements.txt

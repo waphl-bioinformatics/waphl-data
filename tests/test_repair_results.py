@@ -72,6 +72,8 @@ def bucket(tmp_path):
         result_row("V", "V1", wf="vaper", reference="refA", summary=v_sum, log=["s3://l"]),
         result_row("W", "V1", wf="vaper", reference="no reference", summary=v_sum, log=["s3://l"],
                    qc_status="FAIL", species=None),
+        result_row("R", "P1", log=[log], raw_reads=["s3://r/R_R1.fastq.gz"], accept=False, reject=True,
+                   status="reject"),                                     # rejected, with gaps
     ])
     io_ops.write_delta(results, str(b / "tables/results"), key_cols=dp.RESULTS_TABLE_MERGE_KEYS,
                        partition_by=dp.RESULTS_TABLE_PARTITIONS, table="results")
@@ -153,3 +155,15 @@ def test_s3_store_lists_and_checks_objects():
         assert store.list("data/id=A/workflow=phoenix/run=P1/") == [f"s3://res/{key}"]
         assert store.exists(f"s3://res/{key}") and not store.exists("s3://res/data/missing")
         assert store.uri("tables/results") == "s3://res/tables/results"
+
+
+def test_accepted_only_skips_rejected_results(bucket, tmp_path):
+    rr.main(["--bucket", str(bucket), "--out", str(tmp_path / "all.csv")])
+    assert "R" in set(pd.read_csv(tmp_path / "all.csv")["id"])                  # checked by default
+    rr.main(["--bucket", str(bucket), "--out", str(tmp_path / "acc.csv"), "--accepted-only", "--apply"])
+    report = pd.read_csv(tmp_path / "acc.csv")
+    assert "R" not in set(report["id"])
+    assert statuses(report)[("B", "summary")] == "filled_from_data_dir"         # accepted rows still repaired
+    res = io_ops.read_delta_as_pandas(str(bucket / "tables/results")).set_index("id")
+    assert pd.isna(res.loc["R", "summary"]) and res.loc["R", "status"] == "reject"
+    assert pd.notna(res.loc["B", "summary"])

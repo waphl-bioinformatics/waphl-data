@@ -45,7 +45,11 @@ since it rewrites the result rows it fills.
 Usage (repo root; AWS credentials for the results bucket):
   PYTHONPATH=src python helpers/repair_results.py --bucket <res-bucket>
   PYTHONPATH=src python helpers/repair_results.py --bucket <res-bucket> --workflow-alt phoenix --run <run>
+  PYTHONPATH=src python helpers/repair_results.py --bucket <res-bucket> --accepted-only
   PYTHONPATH=src python helpers/repair_results.py --bucket <res-bucket> --apply
+
+--accepted-only repairs accepted results only (status=accept): rejected rows
+are neither checked, reported nor written.
 """
 from __future__ import annotations
 
@@ -526,6 +530,8 @@ def main(argv=None) -> int:
     ap.add_argument("--bucket", required=True, help="results bucket (or a local folder)")
     ap.add_argument("--workflow-alt", nargs="+", help="only these workflows")
     ap.add_argument("--run", nargs="+", help="only these runs")
+    ap.add_argument("--accepted-only", action="store_true",
+                    help="only repair accepted results (status=accept); rejected rows are left alone")
     ap.add_argument("--schemes", default="schemes", help="scheme folder (default ./schemes)")
     ap.add_argument("--out", default="repair_report.csv")
     ap.add_argument("--apply", action="store_true", help="write the fixes (default: dry run)")
@@ -535,11 +541,14 @@ def main(argv=None) -> int:
     schemes = load_schemes(a.schemes)
     wfs = a.workflow_alt or sorted(schemes)
     filters = [("workflow_alt", "in", wfs)]
-    results = io_ops.read_delta_as_pandas(store.uri(io_ops.RESULTS_PREFIX), filters=filters)
+    # status is a partition column of the results table, so this only reads the accepted partitions.
+    res_filters = filters + ([("status", "=", "accept")] if a.accepted_only else [])
+    results = io_ops.read_delta_as_pandas(store.uri(io_ops.RESULTS_PREFIX), filters=res_filters)
     if a.run:
         results = results[results["run"].isin(a.run)]
     meta = io_ops.read_delta_as_pandas(store.uri(io_ops.FILES_PREFIX), filters=filters)
-    print(f"{len(results)} results row(s), {len(meta)} metadata row(s), schemes: {', '.join(wfs)}")
+    print(f"{len(results)} {'accepted ' if a.accepted_only else ''}results row(s), {len(meta)} metadata row(s), "
+          f"schemes: {', '.join(wfs)}")
 
     rep = Repairer(store, schemes, meta, results)
     report = rep.run()

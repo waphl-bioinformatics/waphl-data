@@ -324,6 +324,7 @@ table but missing from the bucket are reported, not guessed.
 ```bash
 PYTHONPATH=src python helpers/repair_results.py --bucket <res-bucket>                      # dry run + report
 PYTHONPATH=src python helpers/repair_results.py --bucket <res-bucket> --workflow-alt phoenix --run <run>
+PYTHONPATH=src python helpers/repair_results.py --bucket <res-bucket> --accepted-only    # accepted results only
 PYTHONPATH=src python helpers/repair_results.py --bucket <res-bucket> --apply
 ```
 
