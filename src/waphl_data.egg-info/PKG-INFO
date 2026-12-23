@@ -8,7 +8,6 @@ Requires-Dist: boto3>=1.34
 Requires-Dist: s3fs>=2026.6.0
 Requires-Dist: fsspec>=2026.6.0
 Requires-Dist: deltalake>=1.4
-Requires-Dist: pyyaml
 Requires-Dist: openpyxl>=3.1
 Requires-Dist: requests>=2.32
 Requires-Dist: tqdm>=4.67

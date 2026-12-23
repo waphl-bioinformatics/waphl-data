@@ -10,7 +10,7 @@ import time
 from collections import defaultdict
 
 from shared import io_ops, ui
-from dashboard.inspect import result_table, utils, review, excel_io
+from dashboard.inspect import existing, result_table, utils, review, excel_io
 
 from shared.io_ops import FILES_PREFIX, RESULTS_PREFIX
 from shared import data_processing, schemas
@@ -283,6 +283,13 @@ def build_results(df_files):
         df_inspect["_derived"] = [
             ", ".join(derived.get((r.id, r.id_alt, r.run), [])) for r in df_inspect.itertuples()
         ]
+        # Earlier accepted results for the same sample (and reference): what accepting would do to them.
+        try:
+            accepted = utils.accepted_results(st.session_state.res_bucket, st.session_state.inspect_workflow)
+            ts_map = data_processing.summary_timestamps(st.session_state.get("df_workflow_files"))
+            df_inspect = df_inspect.join(existing.annotate(df_inspect, accepted, ts_map))
+        except Exception as e:
+            ui.push_message(f"Couldn't check for earlier accepted results: {e}", type="warning")
         review.init(df_inspect)
 
 
@@ -643,6 +650,7 @@ def write_submission(df_edited, df_decided, user, source_bucket):
         table="results",
     )
     write_file_decisions(df_decided, f"s3://{source_bucket}/{FILES_PREFIX}")
+    utils.accepted_results.clear()
     return len(df_results), len(df_decided)
 
 
@@ -662,6 +670,23 @@ def submit_dialog():
     c[1].metric("Reject", f"{rej:,}")
     c[2].metric("Back to queue", f"{back:,}")
     c[3].metric("Files leaving queue", f"{len(df_decided):,}")
+    b = review.base()
+    if "_existing_kind" in b.columns:
+        acc_mask = b["accept"].eq(True)
+        repl = b[acc_mask & b["_existing_kind"].eq("replace")]
+        upd = b[b["_existing_kind"].eq("update") & (acc_mask | b["reject"].eq(True))]
+        older = b[acc_mask & b["_existing_kind"].eq("older")]
+        if not repl.empty:
+            st.warning(f"{len(repl):,} accepted result(s) replace an earlier accepted result for the same sample: "
+                       + ", ".join(f"{a} (was {r})" for a, r in zip(repl["id_alt"], repl["_existing_run"])))
+        if not upd.empty:
+            n_rej = int(upd["reject"].eq(True).sum())
+            st.info(f"{len(upd):,} result(s) were already accepted for the same run and will be updated"
+                    + (f"; {n_rej:,} of them change from accepted to rejected" if n_rej else "") + ".")
+        if not older.empty:
+            st.info(f"{len(older):,} accepted result(s) are older than the sample's accepted result, which stays "
+                    "the one reports use: " + ", ".join(f"{a} (keeps {r})"
+                                                         for a, r in zip(older["id_alt"], older["_existing_run"])))
     kept = st.session_state.get("shared_kept", pd.DataFrame())
     if not kept.empty:
         st.info(f"{len(kept):,} shared file(s) ({', '.join(sorted(kept['type'].astype(str).unique()))}) stay in the "

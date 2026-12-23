@@ -47,6 +47,22 @@ def run_handler() -> None:
             st.warning(stderr_buf.getvalue())
 
 
+def search_terra(project: str, workspace: str):
+    """Every submission in the workspace, straight from Terra, annotated with
+    its cache status (see search.annotate). Raises on Terra/credential errors."""
+    from dashboard.transfer.prod2res_terra import search
+    secret = utils.default("google_secret", "GOOGLE_CREDENTIALS_SECRET")
+    with config.override_env(GOOGLE_CREDENTIALS_SECRET=secret):
+        config.use_google_credentials()
+        subs, entity_types = search.fetch(project, workspace)
+    try:
+        patterns = config.settings().terra.exclude_workflow_patterns
+    except Exception:
+        patterns = []
+    cache = st.session_state.get("p2rt_df_cache")
+    return search.annotate(subs, entity_types, cache, patterns)
+
+
 def gather_workspace_cache() -> None:
     """Load and combine all cache CSVs for a workspace from S3."""
     res_bucket      = st.session_state.get("res_bucket")

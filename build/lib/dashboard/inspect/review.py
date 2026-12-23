@@ -192,6 +192,14 @@ def display_frame(rows: list, show_files: bool) -> tuple:
     if b["_qc"].ne("").any():
         add("_qc_badge", b["_qc"].map({"pass": "✅ pass", "fail": "❌ fail"}).fillna(""),
             st.column_config.TextColumn("QC"))
+    if "_existing" in b.columns and b["_existing"].astype(str).str.strip().ne("").any():
+        icons = {"replace": "⚠️ ", "update": "↻ ", "older": "ℹ️ "}
+        add("_existing", [icons.get(k, "") + t for k, t in zip(b["_existing_kind"], b["_existing"])],
+            st.column_config.TextColumn(
+                "Existing accepted result",
+                help="An accepted result of this workflow already exists for this sample. ⚠️ accepting this row "
+                     "replaces it (reports use the newest run); ↻ same run, accepting updates it; ℹ️ the earlier "
+                     "result is from a newer run and stays the one reports use."))
 
     summary_cols = [c for c in st.session_state.get("inspect_summary_cols", {}) if c != "id" and c in b.columns]
     for c in summary_cols:

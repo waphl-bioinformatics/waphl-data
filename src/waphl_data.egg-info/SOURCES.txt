@@ -15,6 +15,7 @@ src/dashboard/editor/__init__.py
 src/dashboard/editor/ui.py
 src/dashboard/inspect/__init__.py
 src/dashboard/inspect/excel_io.py
+src/dashboard/inspect/existing.py
 src/dashboard/inspect/result_table.py
 src/dashboard/inspect/review.py
 src/dashboard/inspect/ui.py
@@ -33,6 +34,7 @@ src/dashboard/transfer/prod2res/core.py
 src/dashboard/transfer/prod2res/ui.py
 src/dashboard/transfer/prod2res_terra/__init__.py
 src/dashboard/transfer/prod2res_terra/core.py
+src/dashboard/transfer/prod2res_terra/search.py
 src/dashboard/transfer/prod2res_terra/ui.py
 src/interim_gba/__init__.py
 src/interim_gba/lambda_function.py
@@ -75,6 +77,7 @@ tests/test_copy_lambda.py
 tests/test_dashboard_flow.py
 tests/test_dashboard_helpers.py
 tests/test_dashboard_shared_files.py
+tests/test_existing_results.py
 tests/test_gba_compare.py
 tests/test_interim_gba_legacy.py
 tests/test_metrics.py
@@ -87,4 +90,5 @@ tests/test_run_timestamp.py
 tests/test_schemas.py
 tests/test_seqera.py
 tests/test_terra_cp.py
+tests/test_terra_search.py
 tests/test_write_delta.py
