@@ -129,6 +129,73 @@ RESULTS_FIELDS: List[Field] = [
 
 RESULTS_STATUS_VALUES = frozenset({"accept", "reject"})
 
+# ---------------------------------------------------------------------------
+# Sample sheet table (bs2res): one row per sample per BaseSpace FASTQ
+# generation. Fields that don't map to a column are kept as JSON text in
+# `extras`, so no sample sheet field is ever dropped.
+# ---------------------------------------------------------------------------
+SAMPLESHEET_FIELDS: List[Field] = [
+    Field("env", STRING, nullable=False),
+    Field("run_id", STRING, nullable=False),
+    Field("run", STRING, nullable=False),
+    Field("generation", STRING, nullable=False),     # BaseSpace app session of the FASTQ generation
+    Field("timestamp", INT64, nullable=False),       # same value as the metadata rows of that generation
+    Field("id", STRING, nullable=False),
+    Field("id_alt", STRING, nullable=False, default=""),
+    Field("sample_name", STRING),                    # Sample_Name / original BaseSpace name
+    Field("project", STRING),
+    Field("lanes", STRING_LIST),
+    Field("index", STRING),
+    Field("index2", STRING),
+    Field("description", STRING),
+    Field("applications", STRING_LIST),              # v2 apps with a *_Data row for this sample
+    Field("samplesheet_version", STRING),
+    Field("samplesheet", STRING),                    # `current` path of the sample sheet file
+    Field("header", STRING),                         # JSON: [Header] section
+    Field("reads", STRING),                          # JSON: read structure
+    Field("settings", STRING),                       # JSON: settings per application
+    Field("extras", STRING),                         # JSON: every other field for this sample
+    Field("parser_version", STRING),
+]
+
+# ---------------------------------------------------------------------------
+# Launches table (dashboard): one row per sample per launch (or manifest
+# written without launching). `fastq_*` are results-bucket paths.
+# ---------------------------------------------------------------------------
+LAUNCH_FIELDS: List[Field] = [
+    Field("launch_id", STRING, nullable=False),
+    Field("workflow", STRING, nullable=False),       # pipeline launched (workflow_alt)
+    Field("workflow_run", STRING, nullable=False),   # production run: <prod>/workflow/<workflow>/runs/<workflow_run>/
+    Field("id", STRING, nullable=False),
+    Field("id_alt", STRING, nullable=False, default=""),
+    Field("run", STRING, nullable=False),            # BaseSpace run the reads came from
+    Field("timestamp", INT64, nullable=False),       # read set generation
+    Field("fastq_1", STRING, nullable=False),
+    Field("fastq_2", STRING),
+    Field("manifest", STRING, nullable=False),       # s3:// path of the run's manifest.csv
+    Field("seqera_workflow_id", STRING),             # null when only the manifest was written
+    Field("launched_by", STRING, nullable=False),
+    Field("launched_at", TIMESTAMP, nullable=False),
+    Field("note", STRING),
+]
+
+# ---------------------------------------------------------------------------
+# Queue table (dashboard): whether a read set is waiting to be run. A read
+# set with no row is in the queue (new BaseSpace reads join automatically);
+# launching takes samples out; people can take samples out or put them back.
+# ---------------------------------------------------------------------------
+QUEUE_FIELDS: List[Field] = [
+    Field("id", STRING, nullable=False),
+    Field("run", STRING, nullable=False),            # BaseSpace run
+    Field("timestamp", INT64, nullable=False),       # read set generation
+    Field("id_alt", STRING, nullable=False, default=""),
+    Field("queued", BOOL, nullable=False),
+    Field("changed_by", STRING, nullable=False),
+    Field("changed_at", TIMESTAMP, nullable=False),
+    Field("reason", STRING),                         # e.g. "launched phoenix_20261221-1500", or a note
+    Field("launch_id", STRING),                      # set when a launch took it out
+]
+
 
 def to_arrow_schema(fields: Iterable[Field]) -> pa.Schema:
     # Nullability is enforced by conform(); the Arrow/Delta schema stays
@@ -138,8 +205,15 @@ def to_arrow_schema(fields: Iterable[Field]) -> pa.Schema:
 
 METADATA_SCHEMA = to_arrow_schema(METADATA_FIELDS)
 RESULTS_SCHEMA = to_arrow_schema(RESULTS_FIELDS)
-FIELDS_BY_TABLE = {"metadata": METADATA_FIELDS, "results": RESULTS_FIELDS}
-SCHEMA_BY_TABLE = {"metadata": METADATA_SCHEMA, "results": RESULTS_SCHEMA}
+SAMPLESHEET_SCHEMA = to_arrow_schema(SAMPLESHEET_FIELDS)
+LAUNCH_SCHEMA = to_arrow_schema(LAUNCH_FIELDS)
+QUEUE_SCHEMA = to_arrow_schema(QUEUE_FIELDS)
+FIELDS_BY_TABLE = {"metadata": METADATA_FIELDS, "results": RESULTS_FIELDS,
+                   "samplesheet": SAMPLESHEET_FIELDS, "launches": LAUNCH_FIELDS,
+                   "queue": QUEUE_FIELDS}
+SCHEMA_BY_TABLE = {"metadata": METADATA_SCHEMA, "results": RESULTS_SCHEMA,
+                   "samplesheet": SAMPLESHEET_SCHEMA, "launches": LAUNCH_SCHEMA,
+                   "queue": QUEUE_SCHEMA}
 LIST_COLUMNS = {f.name for f in RESULTS_FIELDS if f.type == STRING_LIST}
 
 

@@ -21,7 +21,7 @@ import pandas as pd
 from firecloud import api as fapi
 from dateutil import parser
 
-from shared import io_ops, data_processing
+from shared import config, io_ops, data_processing
 from shared.aws_ops import log_print
 from prod2res_terra.utils import set_google_credentials
 
@@ -29,18 +29,11 @@ from prod2res_terra.utils import set_google_credentials
 # Configuration
 # ============================================================================
 
-GOOGLE_CLOUD_CREDENTIALS = os.environ.get('GOOGLE_CLOUD_CREDENTIALS')
-DEST_BUCKET              = os.environ.get('DEST_BUCKET')
-JOB_QUEUE                = os.environ.get('JOB_QUEUE')
-JOB_DEFINITION           = os.environ.get('JOB_DEFINITION')
-TERRA_WORKSPACES         = os.environ.get('TERRA_WORKSPACES', '').split(',')
-TERRA_PROJECT            = os.environ.get('TERRA_PROJECT')
-
-# Limit number of new batch jobs submitted per run
-MAX_NEW_RUNS = 3
-
-# Workflows matching these patterns will be excluded
-EXCLUDE_WORKFLOW_PATTERNS = [r"basespace"]
+# Stack wiring (DEST_BUCKET, JOB_QUEUE, JOB_DEFINITION) is read with
+# config.env() when used, so the dashboard can call the handler with its own
+# values. Terra project, workspaces, MAX_NEW_RUNS and the excluded workflow
+# patterns are settings (config.settings().terra); Google credentials come
+# from the credentials secret.
 
 TERRA_CACHE_PREFIX           = io_ops.TERRA_CACHE_PREFIX
 TERRA_CACHE_TABLE_KEYS       = data_processing.TERRA_CACHE_TABLE_KEYS
@@ -62,7 +55,7 @@ BATCH = AWS_SESSION.client("batch")
 
 def should_exclude_workflow(workflow_name):
     """Check if workflow should be excluded based on name patterns."""
-    for pattern in EXCLUDE_WORKFLOW_PATTERNS:
+    for pattern in config.settings().terra.exclude_workflow_patterns:
         if re.search(pattern, workflow_name, flags=re.IGNORECASE):
             return True
     return False
@@ -226,7 +219,7 @@ def in_flight_job_names():
     try:
         paginator = BATCH.get_paginator("list_jobs")
         for status in IN_FLIGHT_STATUSES:
-            for page in paginator.paginate(jobQueue=JOB_QUEUE, jobStatus=status):
+            for page in paginator.paginate(jobQueue=config.env("JOB_QUEUE", required=True), jobStatus=status):
                 names.update(j["jobName"] for j in page.get("jobSummaryList", []))
     except Exception as e:
         log_print(f"WARNING: could not list in-flight Batch jobs: {e}")
@@ -241,8 +234,8 @@ def submit_batch_job(project, workspace, submission_id, workflow, entity_type, d
     try:
         BATCH.submit_job(
             jobName=job_name,
-            jobQueue=JOB_QUEUE,
-            jobDefinition=JOB_DEFINITION,
+            jobQueue=config.env("JOB_QUEUE", required=True),
+            jobDefinition=config.env("JOB_DEFINITION", required=True),
             containerOverrides={
                 'environment': [
                     {'name': 'TERRA_PROJECT', 'value': str(project)},
@@ -251,8 +244,7 @@ def submit_batch_job(project, workspace, submission_id, workflow, entity_type, d
                     {'name': 'TERRA_WORKFLOW', 'value': str(workflow)},
                     {'name': 'TERRA_SUBMISSIONENTITY', 'value': str(entity_type)},
                     {'name': 'TERRA_SUBMISSIONTIME', 'value': str(date_str)},
-                    {'name': 'DEST_BUCKET', 'value': str(DEST_BUCKET)},
-                    {'name': 'GOOGLE_CLOUD_CREDENTIALS', 'value': str(GOOGLE_CLOUD_CREDENTIALS)},
+                    {'name': 'DEST_BUCKET', 'value': str(config.env("DEST_BUCKET", required=True))},
                 ]
             }
         )
@@ -267,21 +259,27 @@ def submit_batch_job(project, workspace, submission_id, workflow, entity_type, d
 # Main Workflow
 # ============================================================================
 
-def process_workspace(workspace):
+def process_workspace(workspace, project=None, max_new_runs=None):
     """
     Process a Terra workspace:
     1. Gather eligible submissions
     2. Update cache
     3. Submit batch jobs for new runs
     """
+    terra = config.settings().terra
+    project = project or terra.project
+    max_new_runs = terra.max_new_runs if max_new_runs is None else max_new_runs
+    dest_bucket = config.env("DEST_BUCKET", required=True)
+    if not project:
+        raise config.ConfigError("Terra project is not set (setting terra.project)")
     log_print(f"Processing workspace: {workspace}")
     
     # Get Terra data
-    entity_types = get_terra_entity_types(TERRA_PROJECT, workspace)
+    entity_types = get_terra_entity_types(project, workspace)
     if not entity_types:
         return
     
-    submissions = get_terra_submissions(TERRA_PROJECT, workspace)
+    submissions = get_terra_submissions(project, workspace)
     if not submissions:
         log_print(f"No submissions found for workspace: {workspace}")
         return
@@ -309,7 +307,7 @@ def process_workspace(workspace):
             ]
     
     if excluded_count > 0:
-        log_print(f"Excluded {excluded_count} submissions matching patterns: {EXCLUDE_WORKFLOW_PATTERNS}")
+        log_print(f"Excluded {excluded_count} submissions matching patterns: {terra.exclude_workflow_patterns}")
     
     if not eligible_runs:
         log_print(f"No eligible submissions found for workspace: {workspace}")
@@ -319,7 +317,7 @@ def process_workspace(workspace):
     latest_runs = find_most_recent_per_entity(eligible_runs)
     
     # Load existing cache
-    cache = gather_workspace_cache(DEST_BUCKET, TERRA_PROJECT, workspace)
+    cache = gather_workspace_cache(dest_bucket, project, workspace)
     if not cache.empty:
         cached_submissions = set(cache["submission_id"].tolist())
         cached_terminal = set(cache[cache["transfer_status"].isin(['complete', 'partial', 'skipped'])]["submission_id"].tolist())
@@ -343,13 +341,13 @@ def process_workspace(workspace):
         if sub_id in cached_terminal:
             continue
 
-        if in_flight and batch_job_name(TERRA_PROJECT, workspace, sub_id) in in_flight:
+        if in_flight and batch_job_name(project, workspace, sub_id) in in_flight:
             log_print(f"Submission {sub_id} still has a copy job in progress; not resubmitting")
             continue
 
         # Determine status
         if sub_id in latest_runs:
-            if len(new_runs) < MAX_NEW_RUNS:
+            if len(new_runs) < max_new_runs:
                 status = 'pending'
                 new_runs[sub_id] = meta
             else:
@@ -362,7 +360,7 @@ def process_workspace(workspace):
                 continue  # Not latest and not in cache yet — nothing to do
         
         new_cache_entries.append({
-            'project': TERRA_PROJECT,
+            'project': project,
             'workspace': workspace,
             'entity_type': meta[1],
             'workflow_name': meta[0],
@@ -373,7 +371,7 @@ def process_workspace(workspace):
     
     # Update cache in S3
     if new_cache_entries:
-        uri = f"s3://{DEST_BUCKET}/{TERRA_CACHE_PREFIX}"
+        uri = f"s3://{dest_bucket}/{TERRA_CACHE_PREFIX}"
         log_print(f"Adding new entries to cache: {uri}")
         df_new_cache = pd.DataFrame(new_cache_entries)
         io_ops.write_delta(
@@ -392,7 +390,7 @@ def process_workspace(workspace):
     
     for sub_id, (workflow, entity_type, date_str) in new_runs.items():
         submit_batch_job(
-            TERRA_PROJECT, 
+            project, 
             workspace, 
             sub_id, 
             workflow, 
@@ -402,12 +400,16 @@ def process_workspace(workspace):
 
 
 def handler(event, context):
-    """Lambda/AWS Batch entry point."""
+    """Lambda entry point. Workspaces and project come from settings (terra.*)."""
+    terra = config.settings().terra
+    if not terra.workspaces:
+        log_print("No Terra workspaces configured (setting terra.workspaces); nothing to do.")
+        return
     set_google_credentials()
-    
-    for workspace in TERRA_WORKSPACES:
+
+    for workspace in terra.workspaces:
         try:
-            process_workspace(workspace)
+            process_workspace(workspace, project=terra.project, max_new_runs=terra.max_new_runs)
         except Exception as e:
             log_print(f"ERROR processing workspace {workspace}: {e}")
             continue

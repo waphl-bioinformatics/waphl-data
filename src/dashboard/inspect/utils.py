@@ -68,6 +68,14 @@ def read_summary(uri: str) -> pd.DataFrame:
     return data_processing.read_table(uri)
 
 
+@st.cache_data(ttl=300, show_spinner="Checking earlier accepted results...")
+def accepted_results(bucket: str, workflow: str) -> pd.DataFrame:
+    """Accepted results of one workflow (cheap: one partition, a few columns).
+    Cleared after each submission."""
+    from dashboard.inspect import existing
+    return existing.load_accepted(bucket, workflow)
+
+
 @st.cache_data(ttl=600, show_spinner="Loading workflows...")
 def not_inspected_workflows(scheme_dir: Path = Path("./schemes")) -> set[str]:
     """Workflows whose scheme sets "inspect": false (e.g. basespace raw reads)."""

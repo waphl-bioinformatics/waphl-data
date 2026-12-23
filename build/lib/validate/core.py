@@ -18,11 +18,14 @@ Metadata <-> data
   M1 missing_object        `current` has no object under data/
   M2 untracked_object      object under data/ with no metadata row (unfiltered runs only)
   M3 path_mismatch         id/workflow/run/file/timestamp in the key disagree with the row
-  M4 duplicate_current     same `current` on more than one metadata row
+                           (reference rows are exempt: see below)
+  M4 duplicate_current     same `current` on more than one metadata row (reference rows
+                           pointing at another row's object are allowed)
   M5 duplicate_file_row    more than one metadata row per merge key
 Results <-> metadata
   R1 unknown_path          results path isn't a metadata `current`
-  R2 wrong_sample          path belongs to another id/id_alt/run (run-level files may be shared in a run)
+  R2 wrong_sample          path belongs to another id/id_alt/run (run-level files may be shared in a run;
+                           a path is fine if any metadata row for it matches the result)
   R3 wrong_type            path's metadata `type` differs from its results column
   R4 not_marked_inspected  path in results but metadata `inspected` is False
   R5 inspected_not_in_results  reportable, inspected sample file in no results row
@@ -60,7 +63,7 @@ import pandas as pd
 import pyarrow as pa
 from deltalake import DeltaTable
 
-from shared import notify, schemas
+from shared import config, notify, schemas
 from shared.data_processing import FILES_TABLE_MERGE_KEYS, RESULTS_TABLE_MERGE_KEYS
 
 DATA_PREFIX = "data"
@@ -122,6 +125,18 @@ def as_str(s: pd.Series) -> pd.Series:
 
 def truthy(s: pd.Series) -> pd.Series:
     return s.astype("string").str.strip().str.lower().isin(["true", "1", "t", "yes"])
+
+
+def is_reference(meta: pd.DataFrame) -> pd.Series:
+    """Reference rows point at an object another row already stored.
+
+    prod2res writes one when a run's manifest names reads that are already in
+    the results bucket (e.g. synced from BaseSpace): nothing is copied, and
+    origin == current. Their key belongs to the row that stored the object.
+    """
+    if "origin" not in meta.columns:
+        return pd.Series(False, index=meta.index)
+    return as_str(meta["origin"]).eq(as_str(meta["current"]))
 
 
 def read_delta(uri: str, workflow_alt):
@@ -222,19 +237,24 @@ def check_metadata_vs_data(meta, data_keys, findings, scoped):
         tracked = set(meta["_key"])
         findings["M2"] = pd.DataFrame({"key": sorted(k for k in data_keys if k not in tracked)})
     frames = []
+    own = meta[~is_reference(meta)]
     for col in ("id", "workflow", "run", "file", "timestamp"):
-        if col not in meta.columns:
+        if col not in own.columns:
             continue
-        kv = meta["_key"].str.extract(rf"(?:^|/){col}=([^/]*)", expand=False)
-        rv = meta[col].astype("string").fillna("")
+        kv = own["_key"].str.extract(rf"(?:^|/){col}=([^/]*)", expand=False)
+        rv = own[col].astype("string").fillna("")
         bad = kv.notna() & (kv != rv)
-        frames.append(pd.DataFrame({"current": meta.loc[bad, "current"], "field": col,
+        frames.append(pd.DataFrame({"current": own.loc[bad, "current"], "field": col,
                                     "row_value": rv[bad], "key_value": kv[bad]}))
     findings["M3"] = pd.concat(frames, ignore_index=True) if frames else pd.DataFrame()
 
 
 def check_metadata_dupes(meta, findings):
-    dup = meta[meta.duplicated("current", keep=False)]
+    # Only rows that own their object count: any number of reference rows may
+    # point at it, but two owning rows for one object is a duplicate.
+    own = meta[~is_reference(meta)]
+    dup_currents = set(own.loc[own.duplicated("current", keep=False), "current"])
+    dup = meta[meta["current"].isin(dup_currents)]
     findings["M4"] = dup[["current", "id", "id_alt", "run", "type", "inspected"]].sort_values("current")
     keys = [k for k in FILES_TABLE_MERGE_KEYS if k in meta.columns]
     d2 = meta[meta.duplicated(keys, keep=False)]
@@ -260,15 +280,20 @@ def explode_results(res, schemes):
 def check_results_vs_metadata(res, meta, schemes, findings):
     long, cols_by_row = explode_results(res, schemes)
     meta = meta.assign(_key=meta["current"].map(to_key))
-    m = meta.drop_duplicates("_key", keep="last").set_index("_key")
 
-    known = long["_key"].isin(m.index)
+    known = long["_key"].isin(set(meta["_key"]))
     findings["R1"] = long.loc[~known, ["id", "id_alt", "run", "column", "path"]]
 
-    j = long[known].join(m[["id", "id_alt", "run", "type", "inspected"]], on="_key", rsuffix="_meta")
-    run_level = j["id_alt_meta"] == ""
-    same_sample = (j["id"] == j["id_meta"]) & (j["id_alt"] == j["id_alt_meta"]) & (j["run"] == j["run_meta"])
-    findings["R2"] = j.loc[~(same_sample | (run_level & (j["run"] == j["run_meta"]))),
+    # A path can have several metadata rows (the row that stored it plus
+    # reference rows). Each result path is judged against its best row: one
+    # for the same sample, else a run-level row of the same run, else any.
+    cand = (long[known].reset_index().rename(columns={"index": "_long"})
+            .merge(meta[["_key", "id", "id_alt", "run", "type", "inspected"]], on="_key", suffixes=("", "_meta")))
+    same_sample = (cand["id"] == cand["id_meta"]) & (cand["id_alt"] == cand["id_alt_meta"]) & (cand["run"] == cand["run_meta"])
+    run_level = (cand["id_alt_meta"] == "") & (cand["run"] == cand["run_meta"])
+    cand["_rank"] = np.where(same_sample, 0, np.where(run_level, 1, 2))
+    j = cand.sort_values(["_long", "_rank"]).drop_duplicates("_long", keep="first")
+    findings["R2"] = j.loc[j["_rank"] == 2,
                            ["id", "id_alt", "run", "column", "path", "id_meta", "id_alt_meta", "run_meta"]]
     findings["R3"] = j.loc[j["column"] != j["type"], ["id", "id_alt", "run", "column", "type", "path"]]
     findings["R4"] = j.loc[~truthy(j["inspected"]), ["id", "id_alt", "run", "column", "path"]]
@@ -369,7 +394,7 @@ def run(bucket, workflow_alt=None, skip_data=False, data_listing=None, schemes_d
         notify_email=False, tables_root=None):
     base = base_uri(bucket)
     troot = base_uri(tables_root) if tables_root else base
-    schemes_dir = Path(schemes_dir or os.environ.get("SCHEMES_DIR", "schemes"))
+    schemes_dir = Path(schemes_dir or config.env("SCHEMES_DIR", "schemes"))
     schemes_ = load_schemes(schemes_dir)
 
     mdt, meta = read_delta(f"{troot}/{FILES_PREFIX}", workflow_alt)
@@ -416,7 +441,7 @@ def run(bucket, workflow_alt=None, skip_data=False, data_listing=None, schemes_d
 
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--bucket", default=os.environ.get("DEST_BUCKET"),
+    ap.add_argument("--bucket", default=config.env("DEST_BUCKET"),
                     help="results bucket name, s3:// URI or local directory (default: $DEST_BUCKET)")
     ap.add_argument("--workflow-alt", help="limit to one workflow_alt")
     ap.add_argument("--data-listing", help="S3 Inventory CSV or key list instead of listing data/")

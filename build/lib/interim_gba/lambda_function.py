@@ -33,21 +33,18 @@ import boto3
 import numpy as np
 import pandas as pd
 
-from shared import io_ops, schemas
+from shared import config, io_ops, schemas
 
 # ----- Global Setup ----- #
-RES_BUCKET = os.environ.get("RES_BUCKET")
+RES_BUCKET = config.env("RES_BUCKET")
 
 SESSION = boto3.session.Session()
 S3      = SESSION.client("s3")
 
 RESULTS_PREFIX = io_ops.RESULTS_PREFIX
 
-SOURCE_TABLE_URI   = f"s3://{RES_BUCKET}/{RESULTS_PREFIX}"
-# Comma-separated workflow_alt values to export (env WORKFLOW_ALT_VALUE).
-WORKFLOW_ALT_VALUES = [w.strip() for w in os.environ.get("WORKFLOW_ALT_VALUE", "phoenix,theiaprok").split(",")
-                       if w.strip()]
-OUTPUT_KEY         = os.environ.get("OUTPUT_KEY", "tables/gba.csv")
+# workflow_alt values to export and the output key are settings
+# (interim_gba.workflows / interim_gba.output_key), read per invocation.
 
 LEGACY_COLUMNS = ["id", "workflow", "timestamp", "qc", "qc_reason", "read_depth", "assembly_len", "n_contigs",
                   "per_gc", "species", "species_conf", "mlst_1", "mlst_2", "mlst_1_scheme", "mlst_2_scheme",
@@ -247,14 +244,16 @@ def write_text(text: str, bucket: str, key: str) -> str:
 
 # ----- Lambda Handler ----- #
 def handler(event, context):
+    res_bucket = config.env("RES_BUCKET", required=True)
+    gba_cfg = config.settings().interim_gba
     try:
-        gba = build_from_tables(SOURCE_TABLE_URI, WORKFLOW_ALT_VALUES)
+        gba = build_from_tables(f"s3://{res_bucket}/{RESULTS_PREFIX}", gba_cfg.workflows)
     except Exception as e:
         log_print(f"Build failed: {e}")
         sys.exit(1)
 
     try:
-        write_text(to_csv_text(gba), RES_BUCKET, OUTPUT_KEY)
+        write_text(to_csv_text(gba), res_bucket, gba_cfg.output_key)
     except Exception as e:
         log_print(f"CSV write failed: {e}")
         sys.exit(1)

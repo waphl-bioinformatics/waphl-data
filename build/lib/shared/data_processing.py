@@ -59,6 +59,30 @@ TERRA_CACHE_TABLE_MERGE_KEYS = [
 ]
 TERRA_CACHE_TABLE_PARTITIONS = ["project", "workspace"]
 
+# ----- BaseSpace Cache -----
+# One row per FASTQ generation of a run. A requeue produces a new generation
+# (new fingerprint), so it is picked up again instead of being skipped.
+BASESPACE_CACHE_TABLE_KEYS = [
+    "env",
+    "run_id",
+    "run",
+    "generation",
+    "fingerprint",
+    "generation_time",
+    "transfer_status",
+]
+BASESPACE_CACHE_TABLE_KEYS_MUTABLE = ["transfer_status"]
+BASESPACE_CACHE_TABLE_MERGE_KEYS = ["env", "run_id", "fingerprint"]
+BASESPACE_CACHE_TABLE_PARTITIONS = ["env"]
+
+# ----- Sample sheet / launches / queue (types in shared/schemas.py) -----
+SAMPLESHEET_TABLE_MERGE_KEYS = ["env", "run_id", "generation", "id"]
+SAMPLESHEET_TABLE_PARTITIONS = ["env"]
+LAUNCH_TABLE_MERGE_KEYS = ["launch_id", "id", "run", "timestamp"]
+LAUNCH_TABLE_PARTITIONS = ["workflow"]
+QUEUE_TABLE_MERGE_KEYS = ["id", "run", "timestamp"]
+QUEUE_TABLE_PARTITIONS = None
+
 
 # ==========
 # Utilities

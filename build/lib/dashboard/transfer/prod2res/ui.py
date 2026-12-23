@@ -7,7 +7,7 @@ import streamlit as st
 
 from dashboard import utils
 from dashboard.transfer.prod2res import core
-from shared import io_ops
+from shared import config, io_ops
 
 # === CONFIG ===
 WORKFLOW_PREFIX = utils.env("WORKFLOW_PREFIX", "workflow")
@@ -66,15 +66,11 @@ def main():
     if not st.button("Transfer Data", type="primary"):
         return
 
-    os.environ.update({
-        "SOURCE_BUCKET": prod_bucket,
-        "DEST_BUCKET":   res_bucket,
-        "QUEUE_URL":     queue_url,
-    })
-
     with st.spinner(f"Gathering files for {run}..."):
         try:
-            out = core.run_handler(event)
+            # Values for this user's call only: never change os.environ here.
+            with config.override_env(SOURCE_BUCKET=prod_bucket, DEST_BUCKET=res_bucket, QUEUE_URL=queue_url):
+                out = core.run_handler(event)
         except (Exception, SystemExit) as e:
             st.error(f"Data transfer failed: {e}")
             st.stop()

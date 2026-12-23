@@ -12,12 +12,16 @@ from pathlib import Path
 import uuid
 from typing import Iterable, Dict, Set, Optional, Any, List, Tuple
 
-from shared import io_ops, data_processing, file_typing, notify
+from shared import config, io_ops, data_processing, file_typing, notify
 from shared.file_typing import FilePatternMatcher, DEFAULT_TYPE
 
 # ----- Global Setup ----- #
-DEST_BUCKET = os.environ.get("DEST_BUCKET")
-QUEUE_URL   = os.environ.get("QUEUE_URL")
+# DEST_BUCKET and QUEUE_URL are stack wiring, read when used (config.env) so the
+# dashboard can run the handler with its own values via config.override_env().
+
+
+def dest_bucket() -> str:
+    return config.env("DEST_BUCKET", required=True)
 BATCH_SIZE = 20
 
 SESSION = boto3.session.Session()
@@ -185,6 +189,12 @@ def _dest_key(sample: Optional[str], workflow: str, run: str, key_bn: str, ts: i
         f"file={key_bn}/timestamp={ts}/{key_bn}"
     )
 
+def is_stored_read(bucket: str, key: str) -> bool:
+    """True when a manifest read already lives under the results bucket's data/."""
+    dest = config.env("DEST_BUCKET")
+    return bool(dest) and bucket == dest and key.startswith(f"{RAW_PREFIX}/")
+
+
 def head_timestamp(bucket: str, key: str) -> int:
     """LastModified epoch for an object; fail if the object is missing."""
     try:
@@ -237,6 +247,26 @@ def classify_keys(
     for sample, src_bucket, key in manifest_reads:
         key_bn = os.path.basename(key)
         ts = head_timestamp(src_bucket, key)
+
+        # Reads already stored in the results bucket (e.g. synced from
+        # BaseSpace by bs2res, the samplesheet builder's paths) are not copied
+        # again: the row points at the stored object. origin == current marks
+        # such a reference row (see validate M3/M4).
+        if is_stored_read(src_bucket, key):
+            stored = f"s3://{src_bucket}/{key}"
+            meta_rows.append({
+                "id": sample,
+                "workflow": workflow,
+                "run": run,
+                "file": key_bn,
+                "timestamp": ts,
+                "reportable": True,
+                "type": "raw_reads",
+                "origin": stored,
+                "current": stored,
+            })
+            continue
+
         dest_key = _dest_key(sample, workflow, run, key_bn, ts)
 
         meta_rows.append({
@@ -248,14 +278,14 @@ def classify_keys(
             "reportable": True,
             "type": "raw_reads",
             "origin": f"s3://{src_bucket}/{key}",   # manifest's own bucket
-            "current": f"s3://{DEST_BUCKET}/{dest_key}",
+            "current": f"s3://{dest_bucket()}/{dest_key}",
         })
 
-        if not check_file(DEST_BUCKET, dest_key, fail=False, message=False):
+        if not check_file(dest_bucket(), dest_key, fail=False, message=False):
             transfer_jobs.append({
                 "SOURCE_BUCKET": src_bucket,
                 "SOURCE_KEY": key,
-                "DEST_BUCKET": DEST_BUCKET,
+                "DEST_BUCKET": dest_bucket(),
                 "DEST_KEY": dest_key,
             })
 
@@ -287,14 +317,14 @@ def classify_keys(
             "reportable": bool(reportable),
             "type": ftype,
             "origin": f"s3://{bucket}/{key}",       # function's bucket
-            "current": f"s3://{DEST_BUCKET}/{dest_key}",
+            "current": f"s3://{dest_bucket()}/{dest_key}",
         })
 
-        if not check_file(DEST_BUCKET, dest_key, fail=False, message=False):
+        if not check_file(dest_bucket(), dest_key, fail=False, message=False):
             transfer_jobs.append({
                 "SOURCE_BUCKET": bucket,
                 "SOURCE_KEY": key,
-                "DEST_BUCKET": DEST_BUCKET,
+                "DEST_BUCKET": dest_bucket(),
                 "DEST_KEY": dest_key,
             })
 
@@ -322,13 +352,13 @@ def push_meta(meta_rows: List[Dict[str, Any]]) -> None:
     # files but never resets `inspected` on files that were already reviewed.
     io_ops.write_delta(
         df=df,
-        uri=f"s3://{DEST_BUCKET}/{FILES_PREFIX}",
+        uri=f"s3://{dest_bucket()}/{FILES_PREFIX}",
         key_cols=FILES_TABLE_MERGE_KEYS,
         partition_by=FILES_TABLE_PARTITIONS,
         table="metadata",
         update_cols=data_processing.FILES_TABLE_INGEST_UPDATE_COLS,
     )
-    log_print(f"Wrote {len(df)} rows to Delta: s3://{DEST_BUCKET}/{FILES_PREFIX}")
+    log_print(f"Wrote {len(df)} rows to Delta: s3://{dest_bucket()}/{FILES_PREFIX}")
 
 
 def chunked(iterable: List[Any], size: int) -> Iterable[List[Any]]:
@@ -386,7 +416,7 @@ def handler(event, context):
     
     if transfer_jobs:
         try:
-            send_to_sqs(transfer_jobs, QUEUE_URL, batch_size=BATCH_SIZE)
+            send_to_sqs(transfer_jobs, config.env("QUEUE_URL", required=True), batch_size=BATCH_SIZE)
         except Exception as e:
             log_print(f"SQS enqueue failed: {e}")
             sys.exit(1)

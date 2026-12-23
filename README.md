@@ -305,3 +305,27 @@ When it's ready, `unset interim_gba.output_key` to write `tables/gba.csv` again.
 **Local runs and tests:** `WAPHL_CONFIG_FILE` (a settings JSON file), `GOOGLE_CREDENTIALS_FILE` (a key file) and
 `BASESPACE_ENVIRONMENTS` (JSON) replace the parameter and secrets. The old variable names (`TERRA_PROJECT`,
 `TERRA_WORKSPACES`, `LOOKBACK_DAYS`, …) still override single settings.
+
+## Repairing gaps in the results table
+
+`helpers/repair_results.py` checks every results row against its workflow's scheme and fills what's missing:
+
+- **Files** (a reportable file type the row has no path for): looked for first in the metadata table (same
+  workflow and run; the sample's own files, or the run's shared files for types a run can share), matching on
+  type or on the scheme's file patterns; then in the data dir (`data/id=<sample>/workflow=<w>/run=<run>/...`).
+  Files found in the data dir are added to the metadata table; metadata rows that get used are marked
+  reportable and inspected (by `repair_results`) with the right type.
+- **Summary values** (a mapped summary column that's null): read from the row's summary file the same way the
+  Inspect page reads it. A missing `run_timestamp` is filled from the summary file's timestamp.
+
+Only empty cells are filled. Ambiguous cases (two possible summary files) and files recorded in the metadata
+table but missing from the bucket are reported, not guessed.
+
+```bash
+PYTHONPATH=src python helpers/repair_results.py --bucket <res-bucket>                      # dry run + report
+PYTHONPATH=src python helpers/repair_results.py --bucket <res-bucket> --workflow-alt phoenix --run <run>
+PYTHONPATH=src python helpers/repair_results.py --bucket <res-bucket> --apply
+```
+
+The report (`repair_report.csv`) has one line per gap with its outcome. `--apply` prints each table's version
+before writing so it can be restored.

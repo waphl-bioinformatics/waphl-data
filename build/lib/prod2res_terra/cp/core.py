@@ -17,6 +17,7 @@ import csv
 import json
 import sys
 import tempfile
+import threading
 import traceback
 import urllib.parse
 from pathlib import Path
@@ -31,7 +32,7 @@ from google.cloud import storage as gcs_storage
 from botocore.exceptions import ClientError
 
 from prod2res_terra.utils import set_google_credentials
-from shared import io_ops, data_processing, notify
+from shared import config, io_ops, data_processing, notify
 from shared.aws_ops import log_print, parse_uri, s3_file_exists
 
 # ============================================================================
@@ -471,12 +472,23 @@ def transfer_local_file(origin_path, s3_bucket, s3_key):
         return False
 
 
+_GCS = threading.local()
+
+
+def gcs_client():
+    """A GCS client per worker thread, with in-memory credentials from the secret."""
+    client = getattr(_GCS, "client", None)
+    if client is None:
+        client = _GCS.client = gcs_storage.Client(project=TERRA_PROJECT, credentials=config.google_credentials())
+    return client
+
+
 def transfer_gcs_file(gcs_uri, s3_bucket, s3_key):
     """Transfer a file from GCS to S3."""
     try:
-        gcs_client = gcs_storage.Client(project=TERRA_PROJECT)
+        gcs_client_ = gcs_client()
         gcs_bucket, gcs_path = parse_uri(gcs_uri)
-        gcs_blob = gcs_client.bucket(gcs_bucket).blob(gcs_path)
+        gcs_blob = gcs_client_.bucket(gcs_bucket).blob(gcs_path)
         
         if not gcs_blob.exists():
             raise FileNotFoundError(f"GCS blob not found: {gcs_uri}")
